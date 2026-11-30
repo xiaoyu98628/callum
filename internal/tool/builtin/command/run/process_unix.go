@@ -8,6 +8,7 @@ import (
 	"os"
 	"syscall"
 
+	"github.com/xiaoyu98628/callum/internal/processgroup"
 	"github.com/xiaoyu98628/callum/internal/tool"
 )
 
@@ -61,12 +62,9 @@ func (p *process) poll() (processExit, bool, error) {
 // stop 只作用于本次独立进程组，不使用进程名或遍历全局进程表。
 // 主动 setsid/setpgid 脱离的后代不在此边界内；这不是操作系统沙箱。
 func (p *process) stop() error {
-	err := syscall.Kill(-p.pid, syscall.SIGKILL)
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
-	}
-	return err
+	return processgroup.Stop(p.pid, p.finished, cleanupTimeout)
 }
+
 func (*process) close() error { return nil }
 
 func fileIdentity(_ *os.File, info os.FileInfo) (string, error) {

@@ -213,13 +213,22 @@ stdio 输出队列最多 64 条，单次写入或等待队列空间超过 5 秒�
 {"jsonrpc":"2.0","id":"provider-list","method":"provider.list","params":{}}
 ```
 
-`get` 返回单个对象，`list` 返回数组。对象字段如下：
+`get` 返回单个对象，`list` 返回分页对象。条目字段如下：
 
 ```json
 {"id":"<provider_id>","name":"我的模型厂商","protocol":"chatcompletions","base_url":"https://<api_host>/v1","has_api_key":true,"created_at":1700000000000,"updated_at":1700000000000}
 ```
 
 查询不会返回密钥明文，`has_api_key` 仅表示是否保存了非空密钥。
+
+`provider.list` 和 `model.list` 共用 `limit`（省略或为 0 时取 100，有效页大小为 1–200）及可选的 `after_id`。按 ID 升序读取，`after_id` 是上一页最后返回的 ID，即使该条目随后被删除也可继续。参数无效返回配置校验错误；不使用 offset。返回结构：
+
+```json
+{"items":[{"id":"<provider_id>","name":"我的模型厂商","protocol":"chatcompletions","base_url":"https://<api_host>/v1","has_api_key":true,"created_at":1700000000000,"updated_at":1700000000000}],"has_more":true,"next_after_id":"<provider_id>"}
+```
+
+继续读取时把 `next_after_id` 作为下一次 `after_id`，并保留筛选参数；`has_more=false` 时 `next_after_id` 为空字符串，空页的 `items` 为 `[]`。每页在同一数据库事务快照内选取并读取条目，同时限制配置源数据估计值为 2 MiB；协议层再将公开条目编码限制为 6 MiB，为通信帧预留空间。字节边界可能使条目数小于 `limit`，不能据此推断结束，应读取 `has_more`。单条记录无法容纳时明确失败。页间没有跨请求事务，配置变更后重新读取目录。此契约替换旧数组返回，客户端与随附服务需同步更新。
+
 
 ### provider.update
 
@@ -279,7 +288,7 @@ stdio 输出队列最多 64 条，单次写入或等待队列空间超过 5 秒�
 {"jsonrpc":"2.0","id":"model-list-enabled","method":"model.list","params":{"selectable_only":true}}
 ```
 
-`get` 返回单个模型对象；`list` 返回数组。对象包含上表配置字段，以及 `id`、`created_at`、`updated_at`。`selectable_only` 默认为 `false`；`true` 只过滤未启用模型，不保证当前适配器支持其选中的所有功能。
+`get` 返回单个模型对象；`list` 返回与 `provider.list` 相同的分页对象。对象包含上表配置字段，以及 `id`、`created_at`、`updated_at`。`selectable_only` 默认为 `false`；`true` 只过滤未启用模型，不保证当前适配器支持其选中的所有功能。
 
 ### model.update
 
@@ -688,6 +697,8 @@ Agent 不设固定模型轮次、累计工具次数或单次响应工具调用�
 
 服务受理时保存独立副本，消息块返回 `attachment_ref`、`name`、`mime`、`size`。零字节文件允许提交，JSON 中零大小可能省略。发送给模型的是附件元数据，正文由 Agent 按需读取：读取技能说明、用 `open_attachment` 获取本轮副本，再通过命令工具运行技能脚本或解释器。文件不经 Responses API 预处理，也不自动转成提示词全文。格式能力由客户端实际提供的技能和依赖决定。
 
+附件不存在、无法读取、引用失效或原件超过读取边界时，返回错误码 `1013`，`data.kind` 为 `attachment_unavailable`，消息为受控的附件说明，不包含底层路径或错误正文。真正的内部存储错误仍按内部错误处理；取消与超时保留原有分类。执行中的附件错误也使用 `attachment_unavailable` 分类保存。
+
 每条消息的图片和文件合计最多 8 个，单个原件最多 16 MiB，合计最多 32 MiB。选择、移除和保留文件使用与图片相同的消息受理及重发事务。以下图片能力和像素规则只作用于 `image` 内容块。
 
 仅在厂商模型实际支持图片输入时执行。以下完整更新记录模型能力，并通过 `model_type` 选择启用文本、图片类型；其余可选元数据会清空：
@@ -836,6 +847,8 @@ usage 原样保留供应商字段，缺失为 NULL；不把零值或估算值当
 
 后续对话会恢复当前分支中失败、取消或中断执行留下的已生效、部分生效或未知操作。通过 `conversation.continue` 显式继续时，也会恢复已保存的只读工具结果。工具调用与结果保持配对，失败回答正文留在历史中。同轮未执行的调用补齐为未执行；编辑重发前的旧分支仍只作审计。
 同一固定操作留下未知、部分生效或已生效但报错的结果后，再次调用会要求用户确认，`authorization.reason` 为 `previous_result_requires_confirmation`；`never` 直接拒绝。批准仍需通过执行前校验，明确成功才解除待核实状态；不会自动重试未知操作。
+
+对内置 `run_command`，服务端在重建私有临时目录后仍检查同一命令的待核实状态及原执行中的历史拒绝。审批的 `request_hash` 继续对应本次完整快照，退出码为 0 的成功执行才解除待核实状态。
 本节字段通过现有 `step.data` 读取，通知结构和 JSON-RPC 方法不变。工具原始输出仍限 64 KiB，外层事实及上下文封装不计入该工具输出上限。
 
 ## 15. 无历史模型调用 model.invoke
@@ -948,6 +961,7 @@ HTTP 状态，不暴露凭据、原始供应商响应体或底层错误链。
 | `1010` | 输出超过字节限制 |
 | `1011` | 服务正在关闭 |
 | `1012` | 系统凭据不可用或凭据无法解密，`data.kind=credentials_unavailable` |
+| `1013` | 附件、图片或请求输入不可用、格式不支持或超过处理边界，结合 `data.kind` 判断 |
 
 错误码存在跨接口复用，应结合方法、`message` 和实际存在的 `data.kind` 解读。普通对话执行后的失败主要通过终态事件中的 `error.kind`、`run.error_kind` 表达，不把 RPC 受理成功当作模型调用成功。
 
