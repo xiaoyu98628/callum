@@ -104,7 +104,7 @@ func newRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger, key
 	var bundle *runtimeassets.Bundle
 	if cfg.RuntimeDir != "" {
 		// 完整资源树校验的文件 I/O 独立计时，不能消耗后续数据库初始化预算。
-		resourceCtx, resourceCancel := context.WithTimeout(runtimeCtx, 30*time.Second)
+		resourceCtx, resourceCancel := context.WithTimeout(runtimeCtx, runtimeassets.ValidationTimeout())
 		bundle, err = runtimeassets.Load(resourceCtx, cfg.RuntimeDir)
 		resourceCancel()
 		if err != nil {

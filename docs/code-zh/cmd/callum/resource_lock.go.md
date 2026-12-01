@@ -17,7 +17,6 @@ import (
 	文件路径包 "path/filepath"
 	正则表达式包 "regexp"
 	系统调用包 "syscall"
-	时间包 "time"
 
 	配置模块包 "github.com/xiaoyu98628/callum/internal/config"
 	运行时资源包 "github.com/xiaoyu98628/callum/internal/runtimeassets"
@@ -142,7 +141,7 @@ func 校验运行时目录(当前连接 *传输模块包.连接, 请求 协议�
 	信息, 错误 := 操作系统包.读取链接自身状态(路径)
 	有效 := false
 	if 错误 == nil && 信息.是否目录() {
-		执行上下文, 取消函数 := 上下文包.创建超时上下文(当前连接.上下文(), 30*时间包.秒)
+		执行上下文, 取消函数 := 上下文包.创建超时上下文(当前连接.上下文(), 运行时资源包.校验超时())
 		if 参数.清单SHA256 == nil {
 			_, 错误 = 运行时资源包.加载(执行上下文, 路径)
 		} else {

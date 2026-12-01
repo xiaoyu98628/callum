@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"syscall"
-	"time"
 
 	"github.com/xiaoyu98628/callum/internal/config"
 	"github.com/xiaoyu98628/callum/internal/runtimeassets"
@@ -141,7 +140,7 @@ func validateRuntimeDirectory(c *transport.Connection, req protocol.Request, dat
 	info, err := os.Lstat(path)
 	valid := false
 	if err == nil && info.IsDir() {
-		ctx, cancel := context.WithTimeout(c.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(c.Context(), runtimeassets.ValidationTimeout())
 		if params.ManifestSHA256 == nil {
 			_, err = runtimeassets.Load(ctx, path)
 		} else {

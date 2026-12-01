@@ -96,14 +96,13 @@ func Decode(reader io.Reader) (Manifest, error) {
 	return value, nil
 }
 
-func hashFile(ctx context.Context, root *os.Root, name string) (_ string, size int64, retErr error) {
+func hashFile(ctx context.Context, root *os.Root, name string, buffer []byte) (_ string, size int64, retErr error) {
 	f, err := root.Open(filepath.FromSlash(name))
 	if err != nil {
 		return "", 0, err
 	}
 	defer func() { retErr = errors.Join(retErr, f.Close()) }()
 	hash := sha256.New()
-	buffer := make([]byte, 128<<10)
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", size, err
@@ -175,6 +174,9 @@ func Inventory(ctx context.Context, directory string) (_ []File, retErr error) {
 	var workers sync.WaitGroup
 	for range min(4, len(files)) {
 		workers.Go(func() {
+			// 工作者串行处理文件，复用缓冲区，避免完整依赖树为每个小文件
+			// 分配 128 KiB；并发启动时保持读取内存有界，减少 GC 争抢。
+			buffer := make([]byte, 128<<10)
 			for checks.Err() == nil {
 				index := next.Add(1) - 1
 				if index >= int64(len(files)) {
@@ -185,7 +187,7 @@ func Inventory(ctx context.Context, directory string) (_ []File, retErr error) {
 					continue
 				}
 				var err error
-				item.SHA256, item.Size, err = hashFile(checks, root, item.Path)
+				item.SHA256, item.Size, err = hashFile(checks, root, item.Path, buffer)
 				if err != nil {
 					cancel(err)
 					return

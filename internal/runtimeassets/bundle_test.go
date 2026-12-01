@@ -1,16 +1,47 @@
 package runtimeassets_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/xiaoyu98628/callum/internal/runtimeassets"
 )
+
+func TestInventoryKeepsHashesWhenReusingReadBuffers(t *testing.T) {
+	directory := t.TempDir()
+	large := bytes.Repeat([]byte("payload"), 20_000)
+	contents := [][]byte{large, nil, []byte("short"), []byte("different"), large, nil, []byte("tail"), large, nil, []byte("last")}
+	expected := make(map[string][]byte, len(contents))
+	for index, content := range contents {
+		name := strconv.Itoa(index)
+		if err := os.WriteFile(filepath.Join(directory, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		expected[name] = content
+	}
+	files, err := runtimeassets.Inventory(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != len(expected) {
+		t.Fatalf("文件清单不完整: %d", len(files))
+	}
+	for _, file := range files {
+		content, ok := expected[file.Path]
+		digest := sha256.Sum256(content)
+		if !ok || file.Size != int64(len(content)) || file.SHA256 != fmt.Sprintf("%x", digest) {
+			t.Fatalf("复用缓冲区污染了文件内容摘要: %+v", file)
+		}
+	}
+}
 
 func fixture(t *testing.T) string {
 	t.Helper()

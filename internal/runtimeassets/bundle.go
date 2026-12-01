@@ -174,6 +174,7 @@ func (b *Bundle) Check(ctx context.Context) (retErr error) {
 	}
 	defer func() { retErr = errors.Join(retErr, root.Close()) }()
 	executables := []Executable{b.manifest.Python, b.manifest.Node, b.manifest.Git.Executable, {Path: b.manifest.Git.ConfigPath}}
+	buffer := make([]byte, 128<<10)
 	for _, executable := range executables {
 		name := executable.Path
 		for {
@@ -195,7 +196,7 @@ func (b *Bundle) Check(ctx context.Context) (retErr error) {
 				name = filepath.ToSlash(rel)
 				continue
 			}
-			hash, size, err := hashFile(ctx, root, name)
+			hash, size, err := hashFile(ctx, root, name, buffer)
 			if err != nil {
 				return fmt.Errorf("内置命令完整性检查失败: %w", err)
 			}

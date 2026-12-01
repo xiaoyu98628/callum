@@ -52,7 +52,7 @@ go run ./cmd/callum
 
 ## 中文代码对照
 
-中文对照统一存放在 `docs/code-zh/`，按源文件相对路径一一对应，并在原文件名后追加 `.md`。例如 `internal/agent/service/loop.go` 对应 `docs/code-zh/internal/agent/service/loop.go.md`。当前覆盖全部 440 个 Go 文件（含测试和平台实现），以及检查脚本和 OAuth 回调页面，共 442 份代码对照。每份对应文件只放翻译代码；翻译规则和完整文件导航集中维护在[中文代码对照说明](docs/code-zh/README.md)中。
+中文对照统一存放在 `docs/code-zh/`，按源文件相对路径一一对应，并在原文件名后追加 `.md`。例如 `internal/agent/service/loop.go` 对应 `docs/code-zh/internal/agent/service/loop.go.md`。当前覆盖全部 441 个 Go 文件（含测试和平台实现），以及检查脚本和 OAuth 回调页面，共 443 份代码对照。每份对应文件只放翻译代码；翻译规则和完整文件导航集中维护在[中文代码对照说明](docs/code-zh/README.md)中。
 
 ## 协作
 
