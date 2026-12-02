@@ -5,9 +5,41 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"syscall"
 
 	"github.com/xiaoyu98628/callum/internal/model"
 )
+
+// ResourceLimitError 说明可信工具内部的资源预算，不回显参数、路径或系统错误原文。
+// Resource 必须由实现提供固定名称；错误仍匹配 ErrLimit。
+type ResourceLimitError struct {
+	Resource string
+	Actual   int
+	Limit    int
+}
+
+func (e *ResourceLimitError) Error() string {
+	return fmt.Sprintf("%s超过资源上限（%d > %d）", e.Resource, e.Actual, e.Limit)
+}
+
+func (*ResourceLimitError) Unwrap() error { return ErrLimit }
+
+// PreparationError 只暴露可信的准备阶段和系统码，原始错误仅保留在错误链中。
+// 仅在业务命令尚未启动时使用；Stage 不得包含参数、路径或凭据。
+type PreparationError struct {
+	Stage string
+	Cause error
+}
+
+func (e *PreparationError) Error() string {
+	if code, ok := errors.AsType[syscall.Errno](e.Cause); ok {
+		return fmt.Sprintf("命令准备失败（%s，系统错误 %d），命令尚未启动", e.Stage, code)
+	}
+	return fmt.Sprintf("命令准备失败（%s），命令尚未启动", e.Stage)
+}
+
+func (e *PreparationError) Unwrap() error { return e.Cause }
 
 const MaxResultBytes = 64 << 10
 const MaxArgumentBytes = 16 << 10

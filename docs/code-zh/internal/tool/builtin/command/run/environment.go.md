@@ -9,7 +9,7 @@ import (
 	UTF8包 "unicode/utf8"
 )
 
-// 白名单只承载基础路径和语言环境，不继承 API 键、令牌、代理凭据或任意工具配置。
+// 白名单只承载基础路径和语言环境，不继承 API Key、令牌、代理凭据或任意工具配置。
 func 基准环境(来源 []string) []string {
 	值集 := map[string]string{}
 	for _, 条目 := range 来源 {
@@ -21,11 +21,16 @@ func 基准环境(来源 []string) []string {
 			键 = 字符串包.目标大写(键)
 		}
 		switch 键 {
+		case "APPDATA", "LOCALAPPDATA":
+			// AppContainer 依赖这些目录变量建立本包环境，仍由系统沙箱限制访问。
+			if 运行时包.目标操作系统 == "windows" {
+				值集[键] = 值
+			}
 		case "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE":
 			值集[键] = 值
 		}
 	}
-	// 可执行文件查找和子进程环境均不使用隐含当前目录或相对 路径 项。
+	// 可执行文件查找和子进程环境均不使用隐含当前目录或相对 PATH 项。
 	var 路径集 []string
 	for _, 路径 := range 文件路径包.拆分列表(值集["PATH"]) {
 		if 文件路径包.是否绝对路径(路径) {
@@ -55,7 +60,7 @@ func 环境值(环境 []string, 键 string) string {
 	return ""
 }
 
-// 沙箱环境 将常用缓存统一定向到本次私有目录，保留平台环境变量名比较规则。
+// sandboxEnvironment 将常用缓存统一定向到本次私有目录，保留平台环境变量名比较规则。
 func 沙箱环境(环境 []string, 目录 string) []string {
 	for _, 键 := range []string{"TMPDIR", "TMP", "TEMP", "GOCACHE", "GOTMPDIR", "npm_config_cache", "PIP_CACHE_DIR"} {
 		环境 = 切片包.删除函数(环境, func(条目 string) bool {

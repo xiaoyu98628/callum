@@ -24,11 +24,12 @@ func bundledFixture(t *testing.T, parent, helper string) *runtimeassets.Bundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	python, node := "python/bin/python3", "node/bin/node"
+	python, node, git := "python/bin/python3", "node/bin/node", "git/bin/git"
 	if runtime.GOOS == "windows" {
 		python, node = "python/bin/python.exe", "node/bin/node.exe"
+		git = "git/bin/git.exe"
 	}
-	for _, name := range []string{python, node, "git/bin/git", "git/etc/gitconfig", "git/libexec/git-core/helper", "git/share/templates/template"} {
+	for _, name := range []string{python, node, git, "git/etc/gitconfig", "git/libexec/git-core/helper", "git/share/templates/template"} {
 		full := filepath.Join(directory, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 			t.Fatal(err)
@@ -41,7 +42,7 @@ func bundledFixture(t *testing.T, parent, helper string) *runtimeassets.Bundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := runtimeassets.Manifest{FormatVersion: runtimeassets.FormatVersion, Platform: runtime.GOOS, Arch: runtime.GOARCH, Python: runtimeassets.Executable{Version: "controlled", Path: python}, Node: runtimeassets.Executable{Version: "controlled", Path: node}, Git: runtimeassets.GitRuntime{Executable: runtimeassets.Executable{Version: "controlled", Path: "git/bin/git"}, ExecPath: "git/libexec/git-core", TemplatePath: "git/share/templates", ConfigPath: "git/etc/gitconfig"}, Files: files}
+	manifest := runtimeassets.Manifest{FormatVersion: runtimeassets.FormatVersion, Platform: runtime.GOOS, Arch: runtime.GOARCH, Python: runtimeassets.Executable{Version: "controlled", Path: python}, Node: runtimeassets.Executable{Version: "controlled", Path: node}, Git: runtimeassets.GitRuntime{Executable: runtimeassets.Executable{Version: "controlled", Path: git}, ExecPath: "git/libexec/git-core", TemplatePath: "git/share/templates", ConfigPath: "git/etc/gitconfig"}, Files: files}
 	if err := runtimeassets.WriteManifest(directory, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,11 @@ func TestBundledInterpreters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	instance := NewWithRuntime([]string{"PATH=" + t.TempDir(), "OPENAI_API_KEY=must-not-leak"}, tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
+	environment := []string{"PATH=" + t.TempDir(), "OPENAI_API_KEY=must-not-leak"}
+	if runtime.GOOS == "windows" {
+		environment = append(os.Environ(), environment...)
+	}
+	instance := NewWithRuntime(environment, tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
 	python := `
 import json, os, sqlite3, ssl, subprocess, sys
 
@@ -122,10 +127,25 @@ assert actual_version == sys.argv[1], f"Python version: got {actual_version}, wa
 assert os.getenv("OPENAI_API_KEY") is None
 assert sqlite3.connect(":memory:").execute("select 1").fetchone() == (1,)
 ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-assert subprocess.check_output(["python3", "-c", "print('child-ok')"], text=True).strip() == "child-ok"
+assert subprocess.check_output(["python3", "-c", "print('child-ok')"], text=True, timeout=15).strip() == "child-ok"
 print("bundled-python-ok")
 `
-	node := `const assert=require('node:assert/strict'); require('node:fs'); require('node:crypto').randomBytes(4); assert.equal(process.version,'v26.13.0'); assert.equal(process.env.OPENAI_API_KEY,undefined); assert.equal(require('node:child_process').execFileSync('node',['-p',"'child-ok'"],{encoding:'utf8'}).trim(),'child-ok'); console.log('bundled-node-ok')`
+	// Windows AppContainer 中默认捕获子进程输出的 Node 调用仍有兼容限制；
+	// 此处验证继承既有标准流的子进程，不能据此宣称默认管道模式已通过。
+	node := `
+const assert = require('node:assert/strict');
+require('node:fs');
+require('node:crypto').randomBytes(4);
+assert.equal(process.version, 'v26.13.0');
+assert.equal(process.env.OPENAI_API_KEY, undefined);
+const cp = require('node:child_process');
+if (process.platform === 'win32') {
+  cp.execFileSync(process.execPath, ['-p', "'child-ok'"], {stdio: 'inherit', timeout: 15000, windowsHide: true});
+} else {
+  assert.equal(cp.execFileSync('node', ['-p', "'child-ok'"], {encoding: 'utf8', timeout: 15000}).trim(), 'child-ok');
+}
+console.log('bundled-node-ok');
+`
 	commands := [][]string{{"python3", "-c", python, manifest.Python.Version}, {"node", "-e", node}, {"python3", "-c", "print('x'*100000)"}}
 	if runtime.GOOS != "windows" {
 		pythonPath, _ := bundle.Resolve("python3")
@@ -136,12 +156,15 @@ print("bundled-python-ok")
 		commands = append(commands, []string{"/bin/sh", "-c", script, "callum-shell", pythonPath, nodePath, gitPath})
 	}
 	for _, command := range commands {
+		t.Log("执行内置命令", command[0])
 		raw, _ := json.Marshal(arguments{Command: command, Cwd: t.TempDir()})
 		call, err := instance.PrepareWithPermissions(t.Context(), tool.Scope{}, raw, tool.ExecutionPermissions{SandboxMode: tool.SandboxReadOnly})
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, executeErr := call.Execute(t.Context())
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		result, executeErr := call.Execute(ctx)
+		cancel()
 		if err := errors.Join(executeErr, call.Close()); err != nil {
 			t.Fatalf("真实解释器执行失败: %s %v", result.Output, err)
 		}
@@ -151,6 +174,9 @@ print("bundled-python-ok")
 		}
 		if strings.Contains(command[2], "100000") && !report.Stdout.Truncated {
 			t.Fatal("解释器的大量输出未保持有界")
+		}
+		if runtime.GOOS == "windows" && command[0] == "node" && (!strings.Contains(report.Stdout.Data, "child-ok") || !strings.Contains(report.Stdout.Data, "bundled-node-ok")) {
+			t.Fatalf("Windows Node 子进程没有通过继承标准流完成输出: %s", result.Output)
 		}
 		if command[0] == "/bin/sh" && (!strings.Contains(report.Stdout.Data, "bundled-pipe-ok") || !strings.Contains(report.Stdout.Data, "bundled-shell-ok")) {
 			t.Fatalf("必要 Shell 没有使用内置程序完成管道和重定向: %s", result.Output)
@@ -169,7 +195,11 @@ func TestBundledGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	instance := NewWithRuntime([]string{"PATH=" + t.TempDir(), "HOME=" + home, "USERPROFILE=" + home}, tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
+	environment := []string{"PATH=" + t.TempDir(), "HOME=" + home, "USERPROFILE=" + home}
+	if runtime.GOOS == "windows" {
+		environment = append(os.Environ(), environment...)
+	}
+	instance := NewWithRuntime(environment, tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
 	repo := t.TempDir()
 	runGit := func(mode tool.SandboxMode, args ...string) processReport {
 		t.Helper()

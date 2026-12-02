@@ -94,6 +94,10 @@
 沙箱请求的公共前置判定和私有缓存环境在该包内共用，系统隔离、权限和进程清理仍由对应平台实现。
 各工具通过内部 `arguments` 包统一校验 JSON 结构，共享文件访问仍由 `filesystem/internal/fileaccess` 提供。
 
+Windows 命令由 `sandboxState` 持有本次 AppContainer、禁用额外特权的令牌、ACL 计划及恢复日志，`process` 持有进程、线程、Job 和私有桌面句柄。审批准备不创建这些运行资源；执行时创建，初始化失败回收已取得的资源，执行结束确认进程树退出后关闭桌面并移除本次 SID 权限。跨进程 ACL 互斥等待传递调用方取消；取消后的回收独立等待最多 30 秒取得互斥量，失败保留恢复记录。启动在实例锁内恢复，失败阻止继续初始化。
+
+目录和网络边界由独立 AppContainer 承担，不叠加 `WRITE_RESTRICTED`，不修改系统 NUL 设备 ACL。目录计划采用 16 KiB 编码预算替代固定四目录限制；ACL 更新只操作已固定的对象，保留用户权限和其他执行的 SID。`tool.ResourceLimitError`、`tool.PreparationError` 定义安全的内部错误说明，Agent 转换为工具结果；协议方法、审批策略、设置与数据库结构不变。使用约束见 [非交互命令执行](tools-and-approvals.md#非交互命令执行)，验证边界见 [Windows 原生验证](development.md#windows-原生验证)。
+
 ## 配置服务、通信与装配
 
 `provider/service.Service` 通过 `provider.Repository` 接口访问配置，由 `sqlite/catalog.Repository` 实现该接口。

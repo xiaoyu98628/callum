@@ -7,6 +7,7 @@ import (
 	错误判断包 "errors"
 	推理调用包 "github.com/xiaoyu98628/callum/internal/inference"
 	字符串包 "strings"
+	系统调用包 "syscall"
 	测试包 "testing"
 	时间包 "time"
 
@@ -14,7 +15,59 @@ import (
 	执行器包 "github.com/xiaoyu98628/callum/internal/agent/executor"
 	会话包 "github.com/xiaoyu98628/callum/internal/conversation"
 	模型包 "github.com/xiaoyu98628/callum/internal/model"
+	工具包 "github.com/xiaoyu98628/callum/internal/tool"
 )
+
+func Test工具资源上限保留安全详情(测试器 *测试包.测试器) {
+	受限错误 := &工具包.资源上限错误{资源名称: "Windows 沙箱目录计划", 实际值: 17000, 上限: 16384}
+	if !错误判断包.是否属于(受限错误, 工具包.超出上限错误) {
+		测试器.报告致命错误("资源错误丢失原有限制类别")
+	}
+	var 输出 struct {
+		错误 struct{ 类别, 消息 string } `json:"error"`
+	}
+	if 错误 := JSON包.反序列化(工具失败(错误判断包.合并(受限错误, 错误判断包.新建("private-path-or-credential"))), &输出); 错误 != nil {
+		测试器.报告致命错误(错误)
+	}
+	if 输出.错误.类别 != "resource_limit" || 输出.错误.消息 != 受限错误.错误() || 字符串包.包含(输出.错误.消息, "private") {
+		测试器.格式化报告致命错误("资源错误没有保留安全说明: %+v", 输出)
+	}
+}
+
+func Test工具准备失败保留阶段并隐藏私有详情(测试器 *测试包.测试器) {
+	已准备 := &工具包.执行准备错误{阶段: "Windows 限制令牌创建", 原因: 错误判断包.合并(错误判断包.新建("private-path-or-credential"), 系统调用包.无效参数错误)}
+	for _, 错误 := range []error{已准备, 错误判断包.合并(工具包.不可用错误, 已准备)} {
+		var 输出 struct {
+			错误 struct{ 类别, 消息 string } `json:"error"`
+		}
+		if 解码错误 := JSON包.反序列化(工具失败(错误), &输出); 解码错误 != nil {
+			测试器.报告致命错误(解码错误)
+		}
+		if 输出.错误.类别 != "execution_prepare_failed" || 输出.错误.消息 != 已准备.错误() || 字符串包.包含(输出.错误.消息, "private") || !错误判断包.是否属于(错误, 系统调用包.无效参数错误) {
+			测试器.格式化报告致命错误("准备阶段诊断或错误链丢失: %+v", 输出)
+		}
+	}
+	for _, 样本 := range []struct {
+		原因 error
+		类别 string
+	}{
+		{上下文包.已取消错误, "cancelled"},
+		{上下文包.超出截止时间错误, "timeout"},
+		{工具包.已拒绝错误, "permission_denied"},
+		{工具包.未知操作结果错误, "outcome_unknown"},
+	} {
+		var 输出 struct {
+			错误 struct{ 类别, 消息 string } `json:"error"`
+		}
+		错误 := 错误判断包.合并(工具包.不可用错误, 已准备, 样本.原因)
+		if 解码错误 := JSON包.反序列化(工具失败(错误), &输出); 解码错误 != nil {
+			测试器.报告致命错误(解码错误)
+		}
+		if 输出.错误.类别 != 样本.类别 {
+			测试器.格式化报告致命错误("准备失败覆盖了既有执行状态: want=%s got=%+v", 样本.类别, 输出)
+		}
+	}
+}
 
 type 已中断消息仓储 struct {
 	智能体包.仓储

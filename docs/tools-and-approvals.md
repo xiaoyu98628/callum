@@ -1,8 +1,24 @@
-# 后端架构
+# Agent 工具与审批
 
-本文件说明 Callum Go 后端的模块职责、依赖方向和装配边界。桌面界面、Electron 进程与客户端状态由独立的 `callum-desktop` 仓库维护。
+本文件说明工具执行和审批边界，并保留相关模块装配与资源所有权说明。桌面界面、Electron 进程与客户端状态由独立的 `callum-desktop` 仓库维护；完整后端职责见 [后端架构](architecture.md)。
 
 运行和验证见 [运行与开发](development.md)，配置与存储见 [存储与模型配置](storage.md)，工具行为见 [Agent 工具与审批](tools-and-approvals.md)；通信字段与请求示例见 [JSON-RPC 协议](jsonrpc.md)；数据一致性、执行恢复、压缩与平台沙箱设计见 [对话、执行与上下文设计](design/conversations.md)。
+
+## 非交互命令执行
+
+`run_command` 接收可执行程序与参数组成的 `command` 数组，不自动套 Shell。未绑定工作区时必须给出绝对 `cwd`；Windows 直接启动 exe/com，脚本需显式指定解释器。内置 `python3`、`node`、`git` 裸命令固定到校验过的资源入口，不要求用户安装或寻找系统解释器。参数、退出码、有界双流输出与取消沿用 [命令协议](jsonrpc.md#20-非交互命令执行) 中的约定。
+
+Windows 受限命令使用独立 AppContainer、禁用额外特权的令牌及 Job，网络关闭；目录和网络隔离不叠加 `WRITE_RESTRICTED`。`APPDATA`、`LOCALAPPDATA` 仅作为受控启动环境保留，不因此授予对应目录访问。私有桌面、进程句柄、profile 和临时权限随执行创建及回收，不修改系统 NUL 设备 ACL，也不在建立沙箱失败时回退普通进程。
+
+读取根包括 cwd、程序目录、可选工作区、本轮工作目录、附件输入及登记的只读资源，按实际路径去重，不扩大为共同父目录。根计划 JSON 最多 16 KiB，不再限制四个目录；命令快照另受 16 KiB 预算约束。ACL 计划最多 65,536 个对象，恢复日志最多 16 MiB。运行时和附件输入保持只读，本轮工作目录与私有临时存储可写。
+
+`use_default` 沿用受理时的执行设置快照。项目写入需绑定工作区、设置允许并提交本次 `workspace_write` 请求及理由，执行前仍需审批；沙箱外 `require_escalated` 请求单独审批。显式完全访问使用当前账户权限，仍校验参数、应用数据、历史拒绝和待核实操作。批准不表示执行成功，失败不自动提权重试。
+
+ACL 更新使用只含 `READ_CONTROL | WRITE_DAC` 的固定句柄和 `NtSetSecurityObject`，只修改已复核对象，不自动遍历现有子项。只读拒绝与读取授权一次合并；回收仅删除本次 SID，保留原有继承规则及其他执行权限。跨进程互斥等待支持取消，取消后清理有独立的 30 秒锁等待预算；失败保留恢复日志，下一次启动恢复失败会阻止初始化。实现和边界差异见 [Windows 沙箱设计](design/conversations.md#windows-原生命令沙箱实现与待验收范围)。
+
+目录计划、ACL 数量或恢复日志超限返回脱敏的 `resource_limit`；命令尚未启动时的沙箱准备或进程创建失败可返回 `execution_prepare_failed`，仅包含固定阶段与可用系统错误码。取消、超时、权限拒绝和未知结果保留对应分类，清理失败不会被描述为成功或命令未执行。
+
+Windows x64 的 PowerShell/cmd、真实 Python 和 XLSX 附件主链路已完成定向原生验证；XLSX Agent 验证使用模拟模型。Node 默认捕获子进程输出的管道调用仍有挂起问题，`stdio: 'inherit'` 子进程已验证；Git 主程序版本查询通过，但 HTTPS 辅助程序仍报告当前目录访问失败。完整 Go、客户端回归未全部通过，ARM64 尚待实机验收，不能由构建或版本输出推断完整兼容。完整运行时 ACL 准备有明显开销，页面用例的原有十秒断言不能代表工具执行上限。复查命令与结果见 [Windows 原生验证](development.md#windows-原生验证)。
 
 ## 模块职责
 

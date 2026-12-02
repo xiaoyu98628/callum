@@ -7,6 +7,20 @@ import (
 	"testing"
 )
 
+func TestWindowsAppContainerEnvironment(t *testing.T) {
+	environment := baseEnvironment([]string{"APPDATA=roaming", "localappdata=local", "OPENAI_API_KEY=private"})
+	if strings.Contains(strings.Join(environment, "\n"), "private") {
+		t.Fatal("应用数据路径白名单引入了凭据")
+	}
+	if runtime.GOOS == "windows" {
+		if environmentValue(environment, "APPDATA") != "roaming" || environmentValue(environment, "LOCALAPPDATA") != "local" {
+			t.Fatal("缺少 AppContainer 必需的环境变量")
+		}
+	} else if environmentValue(environment, "APPDATA") != "" {
+		t.Fatal("Windows 环境变量影响了其他平台")
+	}
+}
+
 func TestSandboxCachesUsePrivateDirectory(t *testing.T) {
 	directory := t.TempDir()
 	source := []string{"HOME=user-home", "TMPDIR=old", "GOCACHE=old", "npm_config_cache=old", "PIP_CACHE_DIR=old"}

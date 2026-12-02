@@ -798,6 +798,8 @@ Agent 不设固定模型轮次、累计工具次数或单次响应工具调用�
 
 单项参数超过 16 KiB 时，失败模型步骤的 `error_kind` 为 `tool_arguments_limit`，说明包含工具名、接收字节数和上限。流式响应可在结束标记前因该边界关闭。确认整批工具未执行且无其他失败后进入同一纠正流程，`input.tool_arguments_correction` 额外记录 `tool`、`actual_bytes`、`limit_bytes`。超限片段及缺失的结束标记保留在失败模型结果中，缺失 usage 不补造。
 
+Windows 沙箱目录计划、ACL 对象数或恢复日志超限时，工具步骤可返回 `resource_limit`，受控说明包含资源名称、实际值和上限，区别于参数或输出超限。命令尚未启动的沙箱装配或进程创建失败返回 `execution_prepare_failed`，只暴露固定阶段及可用的系统错误码，不回显路径、环境或底层错误正文。取消、超时、权限拒绝及未知结果仍优先保留原有分类；特别是资源回收失败不能伪装为命令未执行或执行成功。这些分类不新增 RPC 方法或改变消息结构。
+
 模型步骤 input.token_budget 保存按受理策略解析的规划 input_limit、context_window、max_output_tokens、estimated_input_tokens、estimation_method，估算和模型身份/设置快照分开于实际 usage。关闭自动压缩时普通回答不强制执行该规划预算，且无法解析预算时不附加此字段。
 
 当前实际创建 `model_call`、`tool_call`、`context_compression` 步骤；辅助标题也是单独的 `model_call`。工具步骤通过 `parent_step_id` 关联产生调用的模型步骤，适合客户端按层级折叠和展开。
@@ -1047,7 +1049,7 @@ command 是 1 至 256 项字符串数组，整个参数 JSON 不超过 16 KiB。
 
 `on-request` 自动执行普通只读沙箱命令，已识别的高风险命令逐次询问。`always` 对有效调用逐次询问，`never` 拒绝需要审批的调用。沙箱失败保留退出码及错误，任何更高权限都需要新的明确请求。
 
-`sandbox_permissions` 省略或为 `use_default` 时，macOS 与 Windows 命令保持只读沙箱。需要项目写入时，提交 `workspace_write` 及非空 `justification`。服务端要求绑定工作区、受理快照允许项目写入和单次审批。批准后，命令可修改或删除真实工作区内的文件，网络仍关闭。请求 `require_escalated` 同样需要说明和单次审批，批准后使用当前系统用户的文件和网络权限。Linux 当前命令逐次审批，`workspace_write` 在没有系统沙箱时不可用。Windows 的 AppContainer 实现尚待原生运行验收。
+`sandbox_permissions` 省略或为 `use_default` 时，macOS 与 Windows 命令保持只读沙箱。需要项目写入时，提交 `workspace_write` 及非空 `justification`。服务端要求绑定工作区、受理快照允许项目写入和单次审批。批准后，命令可修改或删除真实工作区内的文件，网络仍关闭。请求 `require_escalated` 同样需要说明和单次审批，批准后使用当前系统用户的文件和网络权限。Linux 当前命令逐次审批，`workspace_write` 在没有系统沙箱时不可用。Windows x64 已完成命令启动、隔离与恢复的定向原生验证；Node 子进程管道、Git 辅助程序、完整回归和 ARM64 实机验收仍有缺口，详见 [Windows 原生验证](development.md#windows-原生验证)。
 
 程序解析、环境白名单、Windows AppContainer、ACL 恢复与平台原生验收范围见 [非交互命令执行](tools-and-approvals.md#非交互命令执行)。
 

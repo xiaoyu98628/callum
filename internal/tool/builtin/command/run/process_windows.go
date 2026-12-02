@@ -1,6 +1,7 @@
 package run
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -17,9 +18,52 @@ import (
 
 type process struct {
 	handle, thread, job windows.Handle
+	desktop             windows.Handle
 	pid                 int
 	finished            bool
 	exit                processExit
+}
+
+// AppContainer 的低完整性进程使用独立桌面，避免默认桌面的初始化失败和交互访问。
+// 仅当前用户和本次包 SID 可访问；句柄随进程树一同回收。
+func sandboxDesktop(state *sandboxState) (windows.Handle, *uint16, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return 0, nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;" + user.User.Sid.String() + ")(A;;0x201ff;;;" + state.sid.String() + ")S:(ML;;NW;;;LW)")
+	if err != nil {
+		return 0, nil, err
+	}
+	name := "CallumSandbox-" + rand.Text()
+	wide, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, nil, err
+	}
+	attributes := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	proc := windows.NewLazySystemDLL("user32.dll").NewProc("CreateDesktopW")
+	value, _, callErr := proc.Call(uintptr(unsafe.Pointer(wide)), 0, 0, 0, 0xf01ff, uintptr(unsafe.Pointer(&attributes)))
+	runtime.KeepAlive(sd)
+	if value == 0 {
+		return 0, nil, callErr
+	}
+	startupName, err := windows.UTF16PtrFromString(`Winsta0\` + name)
+	if err != nil {
+		return 0, nil, errors.Join(err, closeSandboxDesktop(windows.Handle(value)))
+	}
+	return windows.Handle(value), startupName, err
+}
+
+func closeSandboxDesktop(handle windows.Handle) error {
+	if handle == 0 {
+		return nil
+	}
+	proc := windows.NewLazySystemDLL("user32.dll").NewProc("CloseDesktop")
+	result, _, err := proc.Call(uintptr(handle))
+	if result == 0 {
+		return err
+	}
+	return nil
 }
 
 func (p *process) processID() int { return p.pid }
@@ -37,6 +81,11 @@ func openTargetPath(path string) (*os.File, error) {
 }
 
 func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started *process, retErr error) {
+	defer func() {
+		if started == nil && retErr != nil {
+			retErr = &tool.PreparationError{Stage: "Windows 进程启动", Cause: retErr}
+		}
+	}()
 	var jobName *uint16
 	var err error
 	if fixed.boundary.Sandboxed {
@@ -86,14 +135,14 @@ func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started 
 		handles = append(handles, handle)
 	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("固定 Windows 子进程句柄: %w", err)
 	}
 	// Windows 10+ 的创建时 Job 关联消除“启动后再加入”的运行窗口。
 	// 属性值来自 Windows SDK winbase.h / ProcThreadAttributeJobList（13）。
 	const procThreadAttributeJobList = 0x0002000d
 	jobs := []windows.Handle{job}
 	if err := attributes.Update(procThreadAttributeJobList, unsafe.Pointer(&jobs[0]), unsafe.Sizeof(jobs[0])); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("关联 Windows 子进程 Job: %w", err)
 	}
 	capabilities := securityCapabilities{SID: fixed.sandboxState.sid}
 	if fixed.boundary.Sandboxed {
@@ -104,7 +153,7 @@ func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started 
 		pinned.Pin(&capabilities)
 		const procThreadAttributeSecurityCapabilities = 0x00020009
 		if err := attributes.Update(procThreadAttributeSecurityCapabilities, unsafe.Pointer(&capabilities), unsafe.Sizeof(capabilities)); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("固定 Windows AppContainer 属性: %w", err)
 		}
 	}
 	application, err := windows.UTF16PtrFromString(fixed.executable.actual)
@@ -124,6 +173,18 @@ func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started 
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	startup.Flags = windows.STARTF_USESTDHANDLES
 	startup.StdInput, startup.StdOutput, startup.StdErr = handles[0], handles[1], handles[2]
+	var desktop windows.Handle
+	if fixed.boundary.Sandboxed {
+		desktop, startup.Desktop, err = sandboxDesktop(&fixed.sandboxState)
+		if err != nil {
+			return nil, fmt.Errorf("创建 Windows 沙箱桌面: %w", err)
+		}
+	}
+	defer func() {
+		if started == nil {
+			retErr = errors.Join(retErr, closeSandboxDesktop(desktop))
+		}
+	}()
 	var native windows.ProcessInformation
 	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_NO_WINDOW)
 	if fixed.boundary.Sandboxed {
@@ -135,7 +196,7 @@ func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started 
 	runtime.KeepAlive(handles)
 	runtime.KeepAlive(jobs)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建 Windows 子进程: %w", err)
 	}
 	if fixed.boundary.Sandboxed {
 		verifyErr := verifySandboxProcess(native.Process, fixed.sandboxState.sid)
@@ -146,7 +207,7 @@ func startProcess(fixed *fixedCommand, stdin, stdout, stderr *os.File) (started 
 			return nil, errors.Join(verifyErr, windows.TerminateJobObject(job, 1), windows.CloseHandle(native.Thread), windows.CloseHandle(native.Process))
 		}
 	}
-	return &process{handle: native.Process, thread: native.Thread, job: job, pid: int(native.ProcessId)}, nil
+	return &process{handle: native.Process, thread: native.Thread, job: job, desktop: desktop, pid: int(native.ProcessId)}, nil
 }
 
 func (p *process) poll() (processExit, bool, error) {
@@ -192,7 +253,7 @@ func (p *process) close() error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return errors.Join(err, windows.CloseHandle(p.thread), windows.CloseHandle(p.handle), windows.CloseHandle(p.job))
+	return errors.Join(err, windows.CloseHandle(p.thread), windows.CloseHandle(p.handle), windows.CloseHandle(p.job), closeSandboxDesktop(p.desktop))
 }
 
 func jobEmpty(job windows.Handle) (bool, error) {

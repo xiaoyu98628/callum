@@ -1,8 +1,39 @@
-# 后端架构
+# 运行与开发
 
-本文件说明 Callum Go 后端的模块职责、依赖方向和装配边界。桌面界面、Electron 进程与客户端状态由独立的 `callum-desktop` 仓库维护。
+本文件维护后端运行、资源接入与验证方式，并保留相关模块装配说明。完整模块职责见 [后端架构](architecture.md)；桌面界面、Electron 进程与客户端状态由独立的 `callum-desktop` 仓库维护。
 
 运行和验证见 [运行与开发](development.md)，配置与存储见 [存储与模型配置](storage.md)，工具行为见 [Agent 工具与审批](tools-and-approvals.md)；通信字段与请求示例见 [JSON-RPC 协议](jsonrpc.md)；数据一致性、执行恢复、压缩与平台沙箱设计见 [对话、执行与上下文设计](design/conversations.md)。
+
+## 内置运行时资源
+
+桌面客户端负责离线准备并安装完整的平台运行时目录；Go 服务通过 `--runtime-dir` 接收该绝对目录，校验 `manifest.json` 和全部清单内容。`python`、`python3`、`node`、`git` 裸命令固定到对应入口，脚本不依赖服务进程的当前目录或用户另装的解释器。省略该参数时沿用原命令查找规则。运行期不下载、解压或切换版本；资源来源、离线归档和平台程序哈希由桌面仓库的开发文档与 `resources/backend/README.md` 维护。
+
+## Windows 原生验证
+
+在 Windows x64、仓库根目录运行针对性回归：
+
+```powershell
+go test -mod=readonly ./internal/tool/builtin/command/run ./internal/agent/service -count=1 -timeout=180s
+```
+
+真实运行时与附件验证需使用本次准备的独立临时资源目录；不要指向日常 `~/.callum`、数据库或凭据目录。以下路径是示例，`runtimes` 必须包含完整平台清单和内容，`skills` 必须包含对应系统技能：
+
+```powershell
+$env:CALLUM_TEST_RUNTIME_DIR = 'C:\Temp\callum-windows-validation\runtimes'
+$env:CALLUM_TEST_SKILLS_DIR = 'C:\Temp\callum-windows-validation\skills'
+go test -mod=readonly ./internal/tool/builtin/command/run -run '^TestBundledInterpreters$' -count=1 -timeout=150s -v
+go test -mod=readonly ./internal/app -run '^TestBundledOfficeSkillsThroughAgentAndFollowUp/spreadsheets$' -parallel=1 -count=1 -timeout=180s -v
+Remove-Item Env:CALLUM_TEST_RUNTIME_DIR
+Remove-Item Env:CALLUM_TEST_SKILLS_DIR
+```
+
+本次命令包、Agent 服务、PowerShell/cmd、真实 Python、文件／网络边界、NULL DACL、并发授权、ACL 继承与恢复的定向原生测试通过。真实 XLSX 附件解析与追问使用隔离资源和模拟模型通过，不包含真实供应商请求。真实 Node 主进程及继承标准流的子进程通过；默认捕获子进程输出的管道仍有挂起问题。Git `--version` 通过，`TestBundledGit` 的 HTTPS 辅助程序当前目录访问失败，后续仓库操作未继续验证。
+
+`go vet -mod=readonly ./...`、`go fix -mod=readonly -diff ./...`、规定的无 CGo 构建、Windows x64／ARM64 release 构建及格式／差异检查通过。完整 `go test -mod=readonly ./...` 未通过，涉及符号链接权限、文件工具、图片读取、句柄断言及应用用例超时；不能据此声称全量检查通过。`scripts/check-race.sh` 因缺少可用 C 编译器未完成，ARM64 仅交叉构建，尚待实机验收。
+
+桌面类型检查、lint、构建及基础页面接入通过。项目写入审批页面用例在默认 10 秒轮询断言下超时，当时工具仍在执行；使用临时 90 秒断言等待配置后通过，测试主体用时 17.1 秒，受控测试文件未修改。完整运行时 ACL 处理有明显开销。客户端全量测试未通过，原生整组复跑出现并发启动和对话集成失败后结束，未完成全套验收。
+
+Windows 命令的权限预算与恢复规则见 [非交互命令执行](tools-and-approvals.md#非交互命令执行)，内部实现见 [Windows 沙箱设计](design/conversations.md#windows-原生命令沙箱实现与待验收范围)。HTTP 429 是独立的模型服务响应，本次本地回归不证明它已消失。
 
 ## 模块职责
 

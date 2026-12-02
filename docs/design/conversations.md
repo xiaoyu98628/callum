@@ -203,7 +203,7 @@ internal/agent/transcript 负责执行轨迹配对校验、失败回答过滤、
 
 同一 `request_hash` 留下未知、部分生效或已生效但报错的结果后，模型再次请求该固定操作必须重新获得用户确认；`never` 策略拒绝，判定原因 `previous_result_requires_confirmation`。这一约束沿当前分支上下文恢复，不自动重试操作；明确成功才解除待核实状态。审批不改变操作事实，也不豁免参数、目标及工作区的执行前校验。
 
-已接入文件创建修改和非交互命令执行；macOS 命令使用 Seatbelt，Windows 已接入 AppContainer 平台实现但原生验收待完成，Linux 仍逐次审批。macOS、Linux、Windows 的原生验证与交叉编译结果分别说明，不将编译通过视为原生运行通过。
+已接入文件创建修改和非交互命令执行；macOS 命令使用 Seatbelt，Windows 已接入 AppContainer，x64 命令及 XLSX 附件主链路已完成定向原生验证，兼容性和完整回归仍有缺口，ARM64 尚待实机验收，Linux 仍逐次审批。macOS、Linux、Windows 的原生验证与交叉编译结果分别说明，不将编译通过视为原生运行通过。
 
 模型与工具结果保留统一 context_message 以重建跨协议上下文，标题不参与工具轨迹；步骤仍保存原始结果和 usage。
 工具调用轮中的暂存正文随 message.updated 清空，最终回答继续流式输出；完整中间文本可查询对应模型步骤。
@@ -251,13 +251,19 @@ Seatbelt 是共享文件系统上的路径访问边界，不是容器或独立�
 
 ### Windows 原生命令沙箱实现与待验收范围
 
-平台代码位于 `internal/tool/builtin/command/run/sandbox*_windows.go`、`process_windows.go` 和 `protection_windows.go`。macOS 的原有实现移入 `sandbox_darwin.go`，Linux 的无系统沙箱行为保留在独立文件。公共 policy、审批协议、设置结构及数据库表未改动。Windows 的只读自动放行、项目写入逐次审批、单次沙箱外请求和显式完全访问已接通调用链；未取得 Windows 原生测试结果，不宣称与 macOS 的实际功能及隔离边界已完全一致。
+平台代码位于 `internal/tool/builtin/command/run/sandbox*_windows.go`、`process_windows.go` 和 `protection_windows.go`。macOS 使用 `sandbox_darwin.go`，Linux 的无系统沙箱行为保留在独立文件。公共 policy、审批协议、设置结构及数据库表不变。Windows 的只读自动放行、项目写入逐次审批、单次沙箱外请求和显式完全访问沿用现有调用链。
 
-Windows 每次执行使用随机名称的独立 AppContainer profile/SID、无 capabilities 的安全属性、`DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED` 令牌和 Job Object。挂起创建后验证 AppContainer 标志、包 SID 与唯一限制 SID，才恢复主线程；任何失败均停止并回收，不回退到普通进程。既有完全访问和已批准的沙箱外调用继续使用原启动链。[Microsoft AppContainer 启动文档](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)、[限制令牌文档](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)是 API 依据，实际 OS 行为仍需原生验证。
+Windows 每次执行使用随机名称的独立 AppContainer profile/SID、无 capabilities 的安全属性、`DISABLE_MAX_PRIVILEGE` 降权令牌和 Job Object。目录及网络隔离由 AppContainer 承担，不叠加 `WRITE_RESTRICTED`，也不把包 SID 传入普通令牌的限制 SID 数组。叠加限制会造成系统设备、CRT 或 CLR 初始化及同步对象访问失败；不通过修改系统 NUL 设备 ACL 兼容这些运行时。令牌默认对象 DACL 只给当前用户、SYSTEM 和本次包身份授权，使本轮进程、线程及同步对象可用，不扩大文件目录权限。挂起创建后验证 AppContainer 标志与实际包 SID，才恢复主线程；任何失败均停止并回收，不回退到普通进程。[Microsoft AppContainer 启动文档](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)和[降权令牌文档](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-createrestrictedtoken)是 API 依据。
+
+受限命令使用只允许当前用户和本次包身份访问的独立低完整性桌面，进程树结束后关闭桌面句柄；创建或校验失败时同样回收已取得的句柄。Windows 基础环境白名单保留 `APPDATA`、`LOCALAPPDATA`，供系统构造包环境。Windows 可将 `TEMP`、`TMP` 重定向到本次 profile 的私有存储，该存储随 profile 删除；本轮附件工作目录继续独立固定并在执行结束时回收。
 
 审批准备仅固定路径、身份、读取根和权限指纹。默认读取项目、cwd、程序目录及系统既有 AppContainer 资源；私有临时目录和 AppContainer 隔离配置存储可写。项目写入限真实工作区，现有 `.git`、`.codex`、`.agents`、`.aws` 拒绝写入；应用数据拒绝访问，祖先不授予删除权限。根目录、授权对象及数据库链接在执行前复核，遍历跳过重解析点；受限模式拒绝 UNC。系统目录使用既有读取权限，不向系统目录增加写入授权。审批显示 `windows-appcontainer`、固定 `readable_roots` 及已有 `writable_roots`。
 
-ACL 计划最多 65,536 个对象，恢复日志最多 16 MiB。每个对象以句柄复核身份后合并本次 SID，不替换其他 SID 权限；目录使用不自动传播到已有子对象的句柄权限，逐项授权，未来子对象使用继承。写入前将完整计划同步到私有 `command-sandboxes/` 日志。跨进程用户级互斥锁串行化 Callum 的 ACL 更新；执行之间使用不同 SID。结束先确认 Job 为空，再删除 profile、移除本次 SID，并扫描固定根和数据目录收回新增/改名对象上的继承条目。失败保留日志与 unknown/清理失败状态；下次启动在数据库实例锁内、打开数据库前恢复，恢复失败阻止启动。
+读取根由 cwd、程序目录、可选工作区、本轮工作目录、附件输入目录及登记的只读资源组成，按实际路径去重，不再限制为四个目录。根计划 JSON 最多 16 KiB，准备、日志写入与恢复共用同一预算；命令快照仍独立受 16 KiB 限制。ACL 计划最多 65,536 个对象，恢复日志最多 16 MiB。
+
+每个对象以只含 `READ_CONTROL | WRITE_DAC` 的句柄复核身份，使用 [NtSetSecurityObject](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetsecurityobject) 只更新本对象的 DACL，避免 `MAXIMUM_ALLOWED` 隐含的删除权限与正在使用的附件目录冲突，也避免自动修改未固定身份的现有子项。只读对象的写拒绝与读取授权在同一次合并中建立；后续单独的读取授权可能覆盖拒绝，不能拆成两次更新。保留其他 SID 的条目、原有继承策略及继承标记，未来子对象仍按父目录规则继承。
+
+修改前将完整计划同步到私有 `command-sandboxes/` 日志。跨进程用户级互斥锁串行化 ACL 更新，等待期间检查调用方取消和超时，不因大型运行时处理超过五秒就判为失败；取消后的权限回收使用独立的 30 秒互斥等待预算。执行之间使用不同包 SID。结束先确认 Job 为空，再删除 profile、移除本次 SID，并扫描固定根和数据目录收回新增/改名对象上的继承条目。失败保留日志与 unknown/清理失败状态；下次启动在数据库实例锁内、打开数据库前恢复，恢复失败阻止启动。
 
 ACL 与 Seatbelt 的边界仍存在差异：读取不是整个用户可读文件系统；已存在元数据目录的对象保护不能表达将来新建同名目录的动态路径规则；外部将对象移出所有根目录可能留下不再使用的 SID 条目；外部 ACL 编辑不参与 Callum 的互斥。共享文件系统的硬链接与并发外部改名不提供副本隔离。不能将这些差异描述为完全等价。
 
@@ -268,7 +274,13 @@ go test -mod=readonly -race -timeout 180s ./internal/tool/builtin/command/... ./
 go test -mod=readonly -race -timeout 180s ./...
 ```
 
-本机 macOS ARM64 运行对应回归，Windows x64/ARM64 只做交叉编译，未运行上述 Windows 测试。待验收还包括 IPv4/IPv6、DNS、重解析点/联接点、短路径、硬链接、审批后路径替换、真实崩溃及未清理 Job 恢复，以及 PowerShell、cmd、Node、Git、Go 的常用任务。Windows 两种原生架构的 ACL、文件内容及进程资源回收均待实机验证。桌面测试已接通只读自动执行、项目写入审批、设置快照及完全访问；测试启用不代表原生执行通过。
+Windows x64 已进行命令启动、PowerShell/cmd、文件与网络边界、NULL DACL、并发授权、ACL 继承和恢复的原生验证，并以隔离运行时及模拟模型贯通 XLSX 附件读取和追问。真实模型供应商调用不在这些验证中。Windows ARM64 仍需实机验收；IPv4/IPv6、DNS、重解析点/联接点、短路径、硬链接、审批后路径替换、真实崩溃及未清理 Job 恢复等未覆盖项目继续单独记录。完整 Go 回归还存在符号链接权限及其他 Windows 用例失败，不能把定向命令回归当作全量检查通过；竞态检查需要可用的 C 编译器。
+
+桌面类型检查、lint 与构建通过，Windows x64 随附程序通过基础页面接入及项目写入审批的 Electron 验证。项目写入用例在原有 10 秒轮询断言下超时，失败快照显示工具仍在执行；使用临时配置将断言等待延长为 90 秒后通过，测试主体用时 17.1 秒，未修改受控测试文件。完整运行时的 ACL 准备和恢复有明显开销，不能承诺命令在十秒内完成。客户端全量测试未通过；原生整组复跑出现并发启动及对话集成失败后结束，未完成全套验收。
+
+真实 Python 已验证 SQLite、SSL、子进程及有界输出；真实 Node 已验证启动、文件/加密模块和使用 `stdio: 'inherit'` 的子进程。当前 Windows AppContainer 中，Node `execFileSync` 默认捕获输出的调用曾发生挂起，继承标准流的调用可以完成；默认管道模式尚未解决，不能据此宣称任意 Node 子进程兼容。需要捕获结果时，可让独立命令通过工具输出返回，或在本轮可写目录中传递结果文件；不以关闭沙箱自动重试。
+
+真实 Git 的 `--version` 已通过；`TestBundledGit` 中的 `remote-https` 辅助程序仍报告无法读取当前工作目录，整组 Git 功能验证未通过。后续仓库操作没有在该次失败后继续执行，不能将版本输出或构建通过视为 Git 功能验收。
 
 ### 会话目录授权
 

@@ -88,22 +88,36 @@ func removeSandboxProfile(name string) error {
 
 func sandboxRestrictedToken(sid *windows.SID) (windows.Token, error) {
 	var original, restricted windows.Token
-	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY, &original); err != nil {
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_ADJUST_DEFAULT, &original); err != nil {
 		return 0, err
 	}
-	entry := windows.SIDAndAttributes{Sid: sid}
-	var pinned runtime.Pinner
-	pinned.Pin(sid)
-	pinned.Pin(&entry)
-	defer pinned.Unpin()
-	// WRITE_RESTRICTED 让任意写入还必须通过本次唯一 SID 的访问检查。
-	// 不把 Everyone 或登录用户加入限制 SID，避免继承其他执行的可写范围。
-	result, _, callErr := createRestrictedToken.Call(uintptr(original), 0x1|0x8, 0, 0, 0, 0, 1, uintptr(unsafe.Pointer(&entry)), uintptr(unsafe.Pointer(&restricted)))
-	runtime.KeepAlive(sid)
+	// 仅禁用额外特权；目录和网络权限由每次独立 AppContainer 的包身份约束。
+	// 不叠加 WRITE_RESTRICTED，避免 NUL 和运行时同步对象的初始化失败。
+	result, _, callErr := createRestrictedToken.Call(uintptr(original), 0x1, 0, 0, 0, 0, 0, 0, uintptr(unsafe.Pointer(&restricted)))
 	err := original.Close()
 	if result == 0 {
 		return 0, errors.Join(callErr, err)
 	}
+	if err != nil {
+		return 0, errors.Join(err, restricted.Close())
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return 0, errors.Join(err, restricted.Close())
+	}
+	// 子进程创建的进程、线程和同步对象也必须允许本次包身份访问。
+	// 仅在令牌默认 DACL 中授权，不扩大任何文件目录的授权范围。
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)(A;;GA;;;" + user.User.Sid.String() + ")(A;;GA;;;" + sid.String() + ")")
+	if err != nil {
+		return 0, errors.Join(err, restricted.Close())
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return 0, errors.Join(err, restricted.Close())
+	}
+	defaultDACL := struct{ ACL *windows.ACL }{acl}
+	err = windows.SetTokenInformation(restricted, windows.TokenDefaultDacl, (*byte)(unsafe.Pointer(&defaultDACL)), uint32(unsafe.Sizeof(defaultDACL)))
+	runtime.KeepAlive(sd)
 	if err != nil {
 		return 0, errors.Join(err, restricted.Close())
 	}
@@ -137,43 +151,16 @@ func verifySandboxProcess(process windows.Handle, expected *windows.SID) (retErr
 		return tool.ErrDenied
 	}
 	runtime.KeepAlive(buffer)
-	restricted, err := token.IsRestricted()
-	if err != nil {
-		return err
-	}
-	if !restricted {
-		return tool.ErrDenied
-	}
-	err = windows.GetTokenInformation(token, windows.TokenRestrictedSids, nil, 0, &returned)
-	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || returned < uint32(unsafe.Sizeof(windows.Tokengroups{})) || returned > 65536 {
-		return errors.Join(tool.ErrDenied, err)
-	}
-	buffer = make([]byte, returned)
-	if err := windows.GetTokenInformation(token, windows.TokenRestrictedSids, &buffer[0], uint32(len(buffer)), &returned); err != nil {
-		return err
-	}
-	groups := (*windows.Tokengroups)(unsafe.Pointer(&buffer[0]))
-	if groups.GroupCount != 1 || !groups.Groups[0].Sid.Equals(expected) {
-		return tool.ErrDenied
-	}
-	runtime.KeepAlive(buffer)
 	return nil
 }
 
-func openSandboxACLPath(path string, directory, readOnly bool) (*os.File, error) {
+func openSandboxACLPath(path string) (*os.File, error) {
 	wide, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
-	// MAXIMUM_ALLOWED 阻止 SetSecurityInfo 自动向已有子项传播权限。
-	// 逐个固定对象更新，才能跳过重解析点并保留每个对象的原有 ACL。
+	// 仅请求安全描述符权限，避免 DELETE 与 os.Root 等持有者的共享模式冲突。
 	access := uint32(windows.READ_CONTROL | windows.WRITE_DAC)
-	if directory {
-		access = windows.MAXIMUM_ALLOWED
-	}
-	if readOnly {
-		access = windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
-	}
 	handle, err := windows.CreateFile(wide, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return nil, err
@@ -198,7 +185,7 @@ func sandboxPathIdentity(path string) (identity string, retErr error) {
 }
 
 func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (retErr error) {
-	file, err := openSandboxACLPath(entry.Path, entry.Directory, remove)
+	file, err := openSandboxACLPath(entry.Path)
 	if remove && (errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)) {
 		return nil
 	}
@@ -238,30 +225,61 @@ func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (ret
 		}
 		return tool.ErrDenied
 	}
-	if remove {
-		filtered, changed, err := removeSandboxACEs(acl, sid)
-		if err != nil || !changed {
-			return err
-		}
-		access := uint32(windows.READ_CONTROL | windows.WRITE_DAC)
-		if directory {
-			access = windows.MAXIMUM_ALLOWED
-		}
-		proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
-		value, _, reopenErr := proc.Call(file.Fd(), uintptr(access), windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT)
-		handle := windows.Handle(value)
-		if handle == windows.InvalidHandle {
-			return reopenErr
-		}
-		defer func() { retErr = errors.Join(retErr, windows.CloseHandle(handle)) }()
-		err = windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, (*windows.ACL)(unsafe.Pointer(&filtered[0])), nil)
-		runtime.KeepAlive(filtered)
+	updated, changed, err := changeSandboxACL(acl, entry, sid, remove)
+	if err != nil || !changed {
+		return err
+	}
+	// NtSetSecurityObject 只更新已固定的对象，不像 SetSecurityInfo 自动遍历
+	// 现有子项；因此既不需要 DELETE 权限，也不会触碰未复核的链接目标。
+	absolute, err := sd.ToAbsolute()
+	if err != nil {
+		return err
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	_, defaulted, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if err := absolute.SetDACL(updated, true, defaulted); err != nil {
+		return err
+	}
+	// SetDACL 会重置继承标记；只调整本次 SID，不改变原有继承策略。
+	const inherited = windows.SE_DACL_AUTO_INHERITED | windows.SE_DACL_AUTO_INHERIT_REQ | windows.SE_DACL_PROTECTED
+	inheritance := control & inherited
+	if inheritance&windows.SE_DACL_AUTO_INHERITED != 0 {
+		inheritance |= windows.SE_DACL_AUTO_INHERIT_REQ
+	}
+	if err := absolute.SetControl(inherited, inheritance); err != nil {
 		return err
 	}
 	var pinned runtime.Pinner
-	pinned.Pin(sid)
+	pinned.Pin(absolute)
+	pinned.Pin(updated)
 	defer pinned.Unpin()
-	trustee := windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_UNKNOWN, TrusteeValue: windows.TrusteeValueFromSID(sid)}
+	proc := windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSetSecurityObject")
+	status, _, _ := proc.Call(file.Fd(), uintptr(windows.DACL_SECURITY_INFORMATION), uintptr(unsafe.Pointer(absolute)))
+	runtime.KeepAlive(sd)
+	runtime.KeepAlive(updated)
+	if int32(status) < 0 {
+		return windows.NTStatus(status).Errno()
+	}
+	return nil
+}
+
+// 合并或移除当前执行的权限，保留其他执行及用户的 ACL 条目。
+func changeSandboxACL(acl *windows.ACL, entry sandboxACLEntry, sid *windows.SID, remove bool) (*windows.ACL, bool, error) {
+	if remove {
+		filtered, changed, err := removeSandboxACEs(acl, sid)
+		if err != nil || !changed {
+			return acl, changed, err
+		}
+		return (*windows.ACL)(unsafe.Pointer(&filtered[0])), true, nil
+	}
+	var pinned runtime.Pinner
+	defer pinned.Unpin()
 	inheritance := uint32(0)
 	if entry.Directory && !entry.SelfOnly {
 		inheritance = windows.OBJECT_INHERIT_ACE | windows.CONTAINER_INHERIT_ACE
@@ -270,7 +288,10 @@ func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (ret
 	if entry.Deny {
 		mode = windows.DENY_ACCESS
 	}
-	entries := []windows.EXPLICIT_ACCESS{{AccessPermissions: windows.ACCESS_MASK(entry.Mask), AccessMode: mode, Inheritance: inheritance, Trustee: trustee}}
+	var entries []windows.EXPLICIT_ACCESS
+	pinned.Pin(sid)
+	trustee := windows.TRUSTEE{TrusteeForm: windows.TRUSTEE_IS_SID, TrusteeType: windows.TRUSTEE_IS_UNKNOWN, TrusteeValue: windows.TrusteeValueFromSID(sid)}
+	entries = append(entries, windows.EXPLICIT_ACCESS{AccessPermissions: windows.ACCESS_MASK(entry.Mask), AccessMode: mode, Inheritance: inheritance, Trustee: trustee})
 	if entry.Directory && !entry.Deny && entry.Mask&windows.FILE_WRITE_DATA != 0 {
 		entries = append(entries, windows.EXPLICIT_ACCESS{AccessPermissions: windows.DELETE, AccessMode: windows.GRANT_ACCESS, Inheritance: inheritance | windows.INHERIT_ONLY_ACE, Trustee: trustee})
 	}
@@ -278,10 +299,7 @@ func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (ret
 		entries = append(entries, windows.EXPLICIT_ACCESS{AccessPermissions: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE, AccessMode: windows.GRANT_ACCESS, Inheritance: inheritance, Trustee: trustee})
 	}
 	updated, err := windows.ACLFromEntries(entries, acl)
-	if err != nil {
-		return err
-	}
-	return windows.SetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, updated, nil)
+	return updated, err == nil, err
 }
 
 // 已有系统安装目录可通过 All Application Packages 提供读取，不修改这些目录的 ACL。

@@ -20,6 +20,11 @@ func baseEnvironment(source []string) []string {
 			key = strings.ToUpper(key)
 		}
 		switch key {
+		case "APPDATA", "LOCALAPPDATA":
+			// AppContainer 依赖这些目录变量建立本包环境，仍由系统沙箱限制访问。
+			if runtime.GOOS == "windows" {
+				values[key] = value
+			}
 		case "PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE":
 			values[key] = value
 		}

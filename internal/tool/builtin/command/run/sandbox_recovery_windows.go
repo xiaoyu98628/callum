@@ -98,12 +98,15 @@ func secureNewSandboxDirectory(path string) error {
 }
 
 func writeSandboxJournal(path string, journal sandboxJournal) (retErr error) {
+	if err := validateSandboxRoots(journal.Roots); err != nil {
+		return err
+	}
 	data, err := json.Marshal(journal)
 	if err != nil {
 		return err
 	}
 	if len(data) > maxSandboxJournalBytes {
-		return tool.ErrLimit
+		return &tool.ResourceLimitError{Resource: "Windows 沙箱恢复日志", Actual: len(data), Limit: maxSandboxJournalBytes}
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -121,7 +124,7 @@ func writeSandboxJournal(path string, journal sandboxJournal) (retErr error) {
 	return file.Sync()
 }
 
-func withSandboxACLLock(operation func() error) (retErr error) {
+func withSandboxACLLock(ctx context.Context, operation func() error) (retErr error) {
 	// Windows Mutex 归操作系统线程所有，持有期间不能让 goroutine 切换线程。
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -138,14 +141,25 @@ func withSandboxACLLock(operation func() error) (retErr error) {
 		return err
 	}
 	defer func() { retErr = errors.Join(retErr, windows.CloseHandle(mutex)) }()
-	state, err := windows.WaitForSingleObject(mutex, 5000)
-	if err != nil {
-		return err
-	}
-	if state != windows.WAIT_OBJECT_0 && state != windows.WAIT_ABANDONED {
-		return tool.ErrUnavailable
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state, err := windows.WaitForSingleObject(mutex, 100)
+		if err != nil {
+			return err
+		}
+		if state == windows.WAIT_OBJECT_0 || state == windows.WAIT_ABANDONED {
+			break
+		}
+		if state != uint32(windows.WAIT_TIMEOUT) {
+			return tool.ErrUnavailable
+		}
 	}
 	defer func() { retErr = errors.Join(retErr, windows.ReleaseMutex(mutex)) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return operation()
 }
 
@@ -203,7 +217,10 @@ func (s *sandboxState) cleanup() error {
 			s.profileOwned = false
 		}
 		if s.aclTouched {
-			err = errors.Join(err, withSandboxACLLock(func() error {
+			// 取消后仍需完成自有权限回收；等待其他执行释放互斥量有独立预算。
+			cleanupCtx, cancel := context.WithTimeout(s.cleanupContext, 30*time.Second)
+			defer cancel()
+			err = errors.Join(err, withSandboxACLLock(cleanupCtx, func() error {
 				var cleanupErr error
 				for _, entry := range s.journal.Entries {
 					cleanupErr = errors.Join(cleanupErr, updateSandboxACL(entry, s.sid, true))
@@ -302,7 +319,7 @@ func RecoverSandbox(ctx context.Context, dataDirectory string) error {
 			return err
 		}
 		if len(data) > maxSandboxJournalBytes {
-			return tool.ErrLimit
+			return &tool.ResourceLimitError{Resource: "Windows 沙箱恢复日志", Actual: len(data), Limit: maxSandboxJournalBytes}
 		}
 		var journal sandboxJournal
 		decoder := json.NewDecoder(strings.NewReader(string(data)))
@@ -329,8 +346,11 @@ func RecoverSandbox(ctx context.Context, dataDirectory string) error {
 		if !filepath.IsAbs(journal.Temporary) || !strings.HasPrefix(filepath.Base(journal.Temporary), "callum-command-") || len(filepath.Base(journal.Temporary)) != len("callum-command-")+26 {
 			return tool.ErrDenied
 		}
-		if len(journal.Entries) > maxSandboxEntries || len(journal.Roots) > maxSandboxRoots {
-			return tool.ErrLimit
+		if len(journal.Entries) > maxSandboxEntries {
+			return &tool.ResourceLimitError{Resource: "Windows 沙箱 ACL 对象数", Actual: len(journal.Entries), Limit: maxSandboxEntries}
+		}
+		if err := validateSandboxRoots(journal.Roots); err != nil {
+			return err
 		}
 		for _, root := range journal.Roots {
 			if !filepath.IsAbs(root.Path) {
@@ -349,7 +369,7 @@ func RecoverSandbox(ctx context.Context, dataDirectory string) error {
 				return tool.ErrDenied
 			}
 		}
-		state := sandboxState{journal: journal, journalPath: path, sid: sid, active: true, profileOwned: true, aclTouched: true}
+		state := sandboxState{journal: journal, journalPath: path, sid: sid, cleanupContext: context.WithoutCancel(ctx), active: true, profileOwned: true, aclTouched: true}
 		if err := state.cleanup(); err != nil {
 			return fmt.Errorf("回收 Windows 沙箱失败: %w", err)
 		}

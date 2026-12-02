@@ -305,12 +305,27 @@ func toolFailure(err error) json.RawMessage {
 		kind, message = "unavailable", "工具或文件不可用"
 	case errors.Is(err, tool.ErrLimit):
 		kind, message = "output_limit", "工具输入或结果超过限制"
+		if detail, ok := errors.AsType[*tool.ResourceLimitError](err); ok {
+			kind, message = "resource_limit", detail.Error()
+		}
 	case errors.Is(err, context.Canceled):
 		kind, message = "cancelled", "操作已取消"
 	case errors.Is(err, context.DeadlineExceeded):
 		kind, message = "timeout", "工具执行超时"
 	case errors.Is(err, model.ErrAttachment):
 		kind, message = "attachment_unavailable", model.ErrAttachment.Error()
+	}
+	if kind == "tool_failed" || kind == "unavailable" {
+		if detail, ok := errors.AsType[*tool.PreparationError](err); ok {
+			switch {
+			case errors.Is(err, context.Canceled):
+				kind, message = "cancelled", "操作已取消"
+			case errors.Is(err, context.DeadlineExceeded):
+				kind, message = "timeout", "工具执行超时"
+			default:
+				kind, message = "execution_prepare_failed", detail.Error()
+			}
+		}
 	}
 	value, _ := json.Marshal(map[string]any{"error": map[string]string{"kind": kind, "message": message}})
 	return value

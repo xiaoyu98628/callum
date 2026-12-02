@@ -17,6 +17,7 @@ import (
 	字符串包 "strings"
 	原子操作包 "sync/atomic"
 	测试包 "testing"
+	时间包 "time"
 
 	配置模块包 "github.com/xiaoyu98628/callum/internal/config"
 	技能包 "github.com/xiaoyu98628/callum/internal/skills"
@@ -158,7 +159,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 					if !字符串包.包含(技能上下文, "可用技能") || !字符串包.包含(技能上下文, "SKILL.md") {
 						测试器.错误文本("模型未收到技能目录")
 					}
-					if !字符串包.包含(技能上下文, 文件路径包.合并(启动配置.数据目录, "skills", ".system", 样本.技能, "SKILL.md")) {
+					技能路径, _ := JSON包.序列化(文件路径包.合并(启动配置.数据目录, "skills", ".system", 样本.技能, "SKILL.md"))
+					if !字符串包.包含(技能上下文, string(技能路径)) {
 						测试器.错误文本("当前文件类型的技能未进入目录")
 					}
 				case 1:
@@ -210,6 +212,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 				}
 			})
 			当前对象 := 共享通信对端(测试器, 运行时)
+			// 持续排空协议事件；完整 Windows 运行时的 ACL 准备可能超过默认单帧等待。
+			当前对象.读取超时 = 90 * 时间包.秒
 			供应商标识 := 结果字符串(测试器, 当前对象.调用(测试器, "provider.create", map[string]any{"name": "Office", "protocol": "chatcompletions", "base_url": 上游.URL + "/v1"}), "id")
 			模型标识 := 结果字符串(测试器, 当前对象.调用(测试器, "model.create", map[string]any{"provider_id": 供应商标识, "display_name": "Office", "remote_model_id": "office", "enabled": true, "context_window": 1000000, "model_type": []string{"text"}}), "id")
 			首个 := 当前对象.调用(测试器, "conversation.send", map[string]any{"model_id": 模型标识, "stream": false, "content": []map[string]string{{"type": "file", "path": 文件路径包.合并(测试夹具集, "report."+样本.扩展名), "name": "report." + 样本.扩展名}}})
@@ -225,7 +229,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 			if 错误 := 操作系统包.写入文件(文件路径包.合并(额外, "SKILL.md"), []byte("---\nname: followup-skill\ndescription: user added skill\n---\n"), 0600); 错误 != nil {
 				测试器.报告致命错误(错误)
 			}
-			要求成功(测试器, 当前对象.调用(测试器, "conversation.send", map[string]any{"conversation_id": 会话, "stream": false, "content": []map[string]string{{"type": "text", "text": 格式化包.格式化字符串("继续读取 %s", 样本.技能)}}}))
+			后续回复 := 当前对象.调用(测试器, "conversation.send", map[string]any{"conversation_id": 会话, "stream": false, "content": []map[string]string{{"type": "text", "text": 格式化包.格式化字符串("继续读取 %s", 样本.技能)}}})
+			要求成功(测试器, 后续回复)
 			当前对象.事件(测试器, "run.completed")
 			if 调用集.加载() != 8 {
 				测试器.格式化报告致命错误("工具循环未完整执行: %d", 调用集.加载())

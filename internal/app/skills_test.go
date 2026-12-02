@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xiaoyu98628/callum/internal/config"
 	"github.com/xiaoyu98628/callum/internal/skills"
@@ -157,7 +158,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 					if !strings.Contains(skillContext, "可用技能") || !strings.Contains(skillContext, "SKILL.md") {
 						t.Error("模型未收到技能目录")
 					}
-					if !strings.Contains(skillContext, filepath.Join(cfg.DataDir, "skills", ".system", sample.skill, "SKILL.md")) {
+					skillPath, _ := json.Marshal(filepath.Join(cfg.DataDir, "skills", ".system", sample.skill, "SKILL.md"))
+					if !strings.Contains(skillContext, string(skillPath)) {
 						t.Error("当前文件类型的技能未进入目录")
 					}
 				case 1:
@@ -209,6 +211,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 				}
 			})
 			p := sharedPeer(t, runtime)
+			// 持续排空协议事件；完整 Windows 运行时的 ACL 准备可能超过默认单帧等待。
+			p.readTimeout = 90 * time.Second
 			providerID := resultString(t, p.call(t, "provider.create", map[string]any{"name": "Office", "protocol": "chatcompletions", "base_url": upstream.URL + "/v1"}), "id")
 			modelID := resultString(t, p.call(t, "model.create", map[string]any{"provider_id": providerID, "display_name": "Office", "remote_model_id": "office", "enabled": true, "context_window": 1000000, "model_type": []string{"text"}}), "id")
 			first := p.call(t, "conversation.send", map[string]any{"model_id": modelID, "stream": false, "content": []map[string]string{{"type": "file", "path": filepath.Join(fixtures, "report."+sample.extension), "name": "report." + sample.extension}}})
@@ -224,7 +228,8 @@ r=Presentation(); s=r.slides.add_slide(r.slide_layouts[1]); s.shapes.title.text=
 			if err := os.WriteFile(filepath.Join(extra, "SKILL.md"), []byte("---\nname: followup-skill\ndescription: user added skill\n---\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			requireOK(t, p.call(t, "conversation.send", map[string]any{"conversation_id": conv, "stream": false, "content": []map[string]string{{"type": "text", "text": fmt.Sprintf("继续读取 %s", sample.skill)}}}))
+			followup := p.call(t, "conversation.send", map[string]any{"conversation_id": conv, "stream": false, "content": []map[string]string{{"type": "text", "text": fmt.Sprintf("继续读取 %s", sample.skill)}}})
+			requireOK(t, followup)
 			p.event(t, "run.completed")
 			if calls.Load() != 8 {
 				t.Fatalf("工具循环未完整执行: %d", calls.Load())

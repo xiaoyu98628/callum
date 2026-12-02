@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/xiaoyu98628/callum/internal/inference"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -13,7 +14,59 @@ import (
 	"github.com/xiaoyu98628/callum/internal/agent/executor"
 	"github.com/xiaoyu98628/callum/internal/conversation"
 	"github.com/xiaoyu98628/callum/internal/model"
+	"github.com/xiaoyu98628/callum/internal/tool"
 )
+
+func TestToolResourceLimitPreservesSafeDetails(t *testing.T) {
+	limited := &tool.ResourceLimitError{Resource: "Windows 沙箱目录计划", Actual: 17000, Limit: 16384}
+	if !errors.Is(limited, tool.ErrLimit) {
+		t.Fatal("资源错误丢失原有限制类别")
+	}
+	var output struct {
+		Error struct{ Kind, Message string } `json:"error"`
+	}
+	if err := json.Unmarshal(toolFailure(errors.Join(limited, errors.New("private-path-or-credential"))), &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.Error.Kind != "resource_limit" || output.Error.Message != limited.Error() || strings.Contains(output.Error.Message, "private") {
+		t.Fatalf("资源错误没有保留安全说明: %+v", output)
+	}
+}
+
+func TestToolPreparationFailurePreservesStageWithoutPrivateDetails(t *testing.T) {
+	prepared := &tool.PreparationError{Stage: "Windows 限制令牌创建", Cause: errors.Join(errors.New("private-path-or-credential"), syscall.EINVAL)}
+	for _, err := range []error{prepared, errors.Join(tool.ErrUnavailable, prepared)} {
+		var output struct {
+			Error struct{ Kind, Message string } `json:"error"`
+		}
+		if decodeErr := json.Unmarshal(toolFailure(err), &output); decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if output.Error.Kind != "execution_prepare_failed" || output.Error.Message != prepared.Error() || strings.Contains(output.Error.Message, "private") || !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("准备阶段诊断或错误链丢失: %+v", output)
+		}
+	}
+	for _, sample := range []struct {
+		cause error
+		kind  string
+	}{
+		{context.Canceled, "cancelled"},
+		{context.DeadlineExceeded, "timeout"},
+		{tool.ErrDenied, "permission_denied"},
+		{tool.ErrUnknownOutcome, "outcome_unknown"},
+	} {
+		var output struct {
+			Error struct{ Kind, Message string } `json:"error"`
+		}
+		err := errors.Join(tool.ErrUnavailable, prepared, sample.cause)
+		if decodeErr := json.Unmarshal(toolFailure(err), &output); decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if output.Error.Kind != sample.kind {
+			t.Fatalf("准备失败覆盖了既有执行状态: want=%s got=%+v", sample.kind, output)
+		}
+	}
+}
 
 type interruptedMessageRepository struct {
 	agent.Repository

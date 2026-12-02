@@ -21,13 +21,26 @@ import (
 const sandboxJournalVersion = 1
 const maxSandboxEntries = 65536
 const maxSandboxJournalBytes = 16 << 20
-const maxSandboxRoots = 4 // cwd、程序目录、可选工作区及完整内置运行时树。
+const maxSandboxRootBytes = tool.MaxArgumentBytes
 
 type sandboxRoot struct {
 	Path     string `json:"path"`
 	Identity string `json:"identity"`
 	Write    bool   `json:"write"`
 	Ambient  bool   `json:"ambient,omitempty"`
+}
+
+// 目录数量随附件、工作区和只读资源组合变化；准备与恢复共用编码预算，
+// 不通过固定业务目录数量或合并父目录扩大授权范围。
+func validateSandboxRoots(roots []sandboxRoot) error {
+	data, err := json.Marshal(roots)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxSandboxRootBytes {
+		return &tool.ResourceLimitError{Resource: "Windows 沙箱目录计划", Actual: len(data), Limit: maxSandboxRootBytes}
+	}
+	return nil
 }
 
 type sandboxACLEntry struct {
@@ -50,14 +63,15 @@ type sandboxJournal struct {
 }
 
 type sandboxState struct {
-	roots        []*fixedPath
-	journal      sandboxJournal
-	journalPath  string
-	sid          *windows.SID
-	token        windows.Token
-	active       bool
-	profileOwned bool
-	aclTouched   bool
+	cleanupContext context.Context
+	roots          []*fixedPath
+	journal        sandboxJournal
+	journalPath    string
+	sid            *windows.SID
+	token          windows.Token
+	active         bool
+	profileOwned   bool
+	aclTouched     bool
 }
 
 func (s *sandboxState) readableRoots() []string {
@@ -164,13 +178,13 @@ func (p *fixedCommand) configureSandbox(a arguments, permissions tool.ExecutionP
 		ambient := !write && (isWindowsSystemDirectory(root.actual, p.environment) || ambientWindowsRead(root.actual))
 		s.journal.Roots = append(s.journal.Roots, sandboxRoot{Path: root.actual, Identity: root.identity, Write: write, Ambient: ambient})
 	}
-	if len(s.journal.Roots) > maxSandboxRoots {
-		return tool.ErrLimit
+	if err := validateSandboxRoots(s.journal.Roots); err != nil {
+		return err
 	}
 	profile, err := json.Marshal(struct {
 		Policy string
 		Roots  []sandboxRoot
-	}{Policy: "windows-appcontainer-v1;no-network;write-restricted;private-temp", Roots: s.journal.Roots})
+	}{Policy: "windows-appcontainer-v2;no-network;disabled-extra-privileges;private-temp", Roots: s.journal.Roots})
 	if err != nil {
 		return err
 	}
@@ -181,6 +195,12 @@ func (p *fixedCommand) configureSandbox(a arguments, permissions tool.ExecutionP
 }
 
 func (p *fixedCommand) setupExecution(ctx context.Context) (cleanup func() error, retErr error) {
+	phase := "Windows 沙箱初始化"
+	defer func() {
+		if retErr != nil {
+			retErr = &tool.PreparationError{Stage: phase, Cause: retErr}
+		}
+	}()
 	if !p.boundary.Sandboxed {
 		return func() error { return nil }, nil
 	}
@@ -188,6 +208,7 @@ func (p *fixedCommand) setupExecution(ctx context.Context) (cleanup func() error
 	if s.active {
 		return nil, tool.ErrDenied
 	}
+	s.cleanupContext = context.WithoutCancel(ctx)
 	// 恢复目录位于模型不可访问的应用数据目录内。每次执行拥有独立 SID 与日志。
 	directory := filepath.Join(p.protectedDirectory.actual, "command-sandboxes")
 	if err := ensureSandboxJournalDirectory(directory); err != nil {
@@ -196,7 +217,7 @@ func (p *fixedCommand) setupExecution(ctx context.Context) (cleanup func() error
 	s.journalPath = filepath.Join(directory, s.journal.Name+".json")
 	sid, err := sandboxSID(s.journal.Name)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("派生 Windows 沙箱 SID: %w", err)
 	}
 	s.sid, s.journal.SID = sid, sid.String()
 	if err := os.Mkdir(p.temporaryPath, 0700); err != nil {
@@ -211,24 +232,29 @@ func (p *fixedCommand) setupExecution(ctx context.Context) (cleanup func() error
 		}
 	}()
 	if err := secureNewSandboxDirectory(p.temporaryPath); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("保护 Windows 沙箱临时目录: %w", err)
 	}
+	phase = "Windows 沙箱 ACL 计划"
 	if err := p.collectSandboxACLs(ctx); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("收集 Windows 沙箱 ACL: %w", err)
 	}
+	phase = "Windows 沙箱恢复日志"
 	if err := writeSandboxJournal(s.journalPath, s.journal); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("保存 Windows 沙箱恢复记录: %w", err)
 	}
 	s.active = true
+	phase = "Windows AppContainer 创建"
 	s.profileOwned, err = newSandboxProfile(s.journal.Name, sid)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建 Windows AppContainer: %w", err)
 	}
+	phase = "Windows 降权令牌创建"
 	s.token, err = sandboxRestrictedToken(sid)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建 Windows 沙箱限制令牌: %w", err)
 	}
-	if err := withSandboxACLLock(func() error {
+	phase = "Windows 沙箱 ACL 授权"
+	if err := withSandboxACLLock(ctx, func() error {
 		s.aclTouched = true
 		for _, entry := range s.journal.Entries {
 			if err := ctx.Err(); err != nil {
@@ -240,7 +266,7 @@ func (p *fixedCommand) setupExecution(ctx context.Context) (cleanup func() error
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("配置 Windows 沙箱 ACL: %w", err)
 	}
 	return s.cleanup, nil
 }
@@ -310,16 +336,14 @@ func (p *fixedCommand) collectSandboxACLs(ctx context.Context) error {
 				mask &^= windows.FILE_TRAVERSE
 			}
 			entries[key] = sandboxACLEntry{Path: path, Identity: identity, Directory: info.IsDir(), Mask: mask, Deny: deny, SelfOnly: selfOnly}
-			if !block && p.protection.ReadOnlyContains(path) {
-				// 只读资源同时需要读取授权和独立写拒绝，不能只创建拒绝条目。
-				entries[key+"\x00readonly-read"] = sandboxACLEntry{Path: path, Identity: identity, Directory: info.IsDir(), Mask: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE}
-			}
+			// 写拒绝与读取授权由同一次 ACL 合并完成，不能随后再用单独的
+			// GRANT_ACCESS 更新同一 SID，否则会覆盖已有写拒绝条目。
 			if !deny && info.IsDir() && p.protection.ProtectsDescendant(path) {
 				// 工作区父目录的继承 DELETE 授权不能抵消资源祖先的固定路径保护。
 				entries[key+"\x00ancestor"] = sandboxACLEntry{Path: path, Identity: identity, Directory: true, Mask: windows.DELETE | sandboxDeleteChild, Deny: true, SelfOnly: true}
 			}
 			if len(entries) > maxSandboxEntries {
-				return tool.ErrLimit
+				return &tool.ResourceLimitError{Resource: "Windows 沙箱 ACL 对象数", Actual: len(entries), Limit: maxSandboxEntries}
 			}
 			return nil
 		})
