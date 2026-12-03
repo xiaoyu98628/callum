@@ -76,9 +76,7 @@ func TestFileToolsIndependentOfWorkspaceThroughStdio(t *testing.T) {
 				path = root
 			}
 			if test.symlink {
-				if err := os.Symlink(file, filepath.Join(workspaceRoot, "note.txt")); err != nil {
-					t.Fatal(err)
-				}
+				testSymlink(t, file, filepath.Join(workspaceRoot, "note.txt"))
 			}
 			if test.relative {
 				path = "note.txt"
@@ -107,10 +105,15 @@ func TestFileToolsIndependentOfWorkspaceThroughStdio(t *testing.T) {
 					t.Errorf("未绑定工作区时丢失工具定义: %d", len(request.Tools))
 				}
 				if test.additional {
+					rootJSON, rootErr := json.Marshal(actualRoot)
+					otherJSON, otherErr := json.Marshal(actualOther)
+					if rootErr != nil || otherErr != nil {
+						t.Errorf("工作区路径编码失败: %v %v", rootErr, otherErr)
+					}
 					found := false
 					for _, message := range request.Messages {
-						if message.Role == "user" && bytes.Contains([]byte(message.Content), []byte(actualRoot)) &&
-							bytes.Contains([]byte(message.Content), []byte(actualOther)) {
+						if message.Role == "user" && bytes.Contains([]byte(message.Content), rootJSON) &&
+							bytes.Contains([]byte(message.Content), otherJSON) {
 							found = true
 						}
 					}

@@ -181,6 +181,17 @@ func (p *fixedCommand) configureSandbox(a arguments, permissions tool.ExecutionP
 	if err := validateSandboxRoots(s.journal.Roots); err != nil {
 		return err
 	}
+	// 非仓库命令（含 HTTPS/LFS 辅助程序）也会向上发现仓库。把查找
+	// 限定到已授权根目录，不让 Git 因探测未授权父目录而把正常 EOF 当成失败。
+	// 首个空项禁止 Git 重新解析父目录；该路径来自服务端固定的真实目录。
+	discoveryRoot := p.directory.actual
+	for _, root := range s.journal.Roots {
+		relative, err := filepath.Rel(root.Path, p.directory.actual)
+		if err == nil && filepath.IsLocal(relative) && len(root.Path) < len(discoveryRoot) {
+			discoveryRoot = root.Path
+		}
+	}
+	p.environment = append(p.environment, "GIT_CEILING_DIRECTORIES="+string(filepath.ListSeparator)+filepath.ToSlash(filepath.Dir(discoveryRoot)))
 	profile, err := json.Marshal(struct {
 		Policy string
 		Roots  []sandboxRoot

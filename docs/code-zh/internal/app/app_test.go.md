@@ -11,15 +11,28 @@ import (
 	网络包 "net"
 	HTTP包 "net/http"
 	HTTP测试包 "net/http/httptest"
+	操作系统包 "os"
 	文件路径包 "path/filepath"
+	运行时 "runtime"
 	字符串转换包 "strconv"
 	字符串包 "strings"
+	系统调用包 "syscall"
 	测试包 "testing"
 	时间包 "time"
 
 	配置模块包 "github.com/xiaoyu98628/callum/internal/config"
 	凭据测试包 "github.com/xiaoyu98628/callum/internal/credentials/credentialstest"
 )
+
+func 创建测试符号链接(测试器 *测试包.测试器, 目标, 链接 string) {
+	测试器.标记测试辅助函数()
+	if 错误 := 操作系统包.符号链接(目标, 链接); 错误 != nil {
+		if 运行时.目标操作系统 == "windows" && 错误判断包.是否属于(错误, 系统调用包.系统错误码(1314)) {
+			测试器.跳过("当前 Windows 账户缺少创建符号链接权限，此分支未验证")
+		}
+		测试器.报告致命错误(错误)
+	}
+}
 
 type 通信帧 struct {
 	标识     string          `json:"id"`
@@ -129,7 +142,7 @@ func (当前应用通信对端 *应用通信对端) 停止(测试器 *测试包.
 	测试器.标记测试辅助函数()
 	文件 := 当前应用通信对端.调用(测试器, "system.shutdown", map[string]any{})
 	要求成功(测试器, 文件)
-	// 关闭响应之后仍可能有已提交的业务通知，读取至 文件结束 才能完成协议排空。
+	// 关闭响应之后仍可能有已提交的业务通知，读取至 EOF 才能完成协议排空。
 	for {
 		var 帧 通信帧
 		if 错误 := 当前应用通信对端.解码器.解码(&帧); 错误 != nil {

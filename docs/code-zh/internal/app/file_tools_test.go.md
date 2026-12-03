@@ -21,11 +21,11 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 	// 各用例独占临时目录、运行时及受控端点，可与其他应用回归并行。
 	测试器.并行()
 	for _, 测试 := range []struct {
-		名称, 操作, 策略, 决定, 错误类别    string
-		边界, 内部, 相对, 符号链接, 替换, 流 bool
-		能力集                     map[string]bool
-		模型类型集                   []string
-		附加                      bool
+		名称, 操作, 策略, 决定, 错误类别        string
+		已绑定工作区, 内部, 相对, 符号链接, 替换, 流 bool
+		能力集                         map[string]bool
+		模型类型集                       []string
+		附加                          bool
 	}{
 		{名称: "unbound_automatic_stream", 流: true},
 		{名称: "tools_false_does_not_disable_tools", 能力集: map[string]bool{"tools": false}, 模型类型集: []string{"text"}},
@@ -34,20 +34,20 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 		{名称: "unbound_always_cancel", 策略: "always", 决定: "cancel"},
 		{名称: "unbound_never", 策略: "never"},
 		{名称: "unbound_relative", 相对: true, 错误类别: "path_base_required"},
-		{名称: "workspace_absolute_inside", 边界: true, 内部: true},
-		{名称: "workspace_absolute_inside_never", 边界: true, 内部: true, 策略: "never"},
-		{名称: "workspace_absolute_inside_always", 边界: true, 内部: true, 策略: "always", 决定: "approved"},
-		{名称: "workspace_absolute_outside", 边界: true},
-		{名称: "workspace_additional_absolute", 边界: true, 附加: true},
-		{名称: "workspace_main_relative_with_additional", 边界: true, 内部: true, 相对: true, 附加: true},
-		{名称: "workspace_outside_never", 边界: true, 策略: "never"},
-		{名称: "workspace_symlink_outside", 边界: true, 符号链接: true, 相对: true},
+		{名称: "workspace_absolute_inside", 已绑定工作区: true, 内部: true},
+		{名称: "workspace_absolute_inside_never", 已绑定工作区: true, 内部: true, 策略: "never"},
+		{名称: "workspace_absolute_inside_always", 已绑定工作区: true, 内部: true, 策略: "always", 决定: "approved"},
+		{名称: "workspace_absolute_outside", 已绑定工作区: true},
+		{名称: "workspace_additional_absolute", 已绑定工作区: true, 附加: true},
+		{名称: "workspace_main_relative_with_additional", 已绑定工作区: true, 内部: true, 相对: true, 附加: true},
+		{名称: "workspace_outside_never", 已绑定工作区: true, 策略: "never"},
+		{名称: "workspace_symlink_outside", 已绑定工作区: true, 符号链接: true, 相对: true},
 		{名称: "unbound_directory", 操作: "list_directory"},
 		{名称: "unbound_directory_never", 操作: "list_directory", 策略: "never"},
-		{名称: "outside_directory", 操作: "list_directory", 边界: true},
+		{名称: "outside_directory", 操作: "list_directory", 已绑定工作区: true},
 		{名称: "unbound_search", 操作: "search_text"},
 		{名称: "unbound_search_never", 操作: "search_text", 策略: "never"},
-		{名称: "outside_search", 操作: "search_text", 边界: true},
+		{名称: "outside_search", 操作: "search_text", 已绑定工作区: true},
 		{名称: "unbound_target_replaced", 策略: "always", 决定: "approved", 替换: true, 错误类别: "permission_denied"},
 	} {
 		测试器.执行(测试.名称, func(测试器 *测试包.测试器) {
@@ -77,9 +77,7 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 				路径 = 根
 			}
 			if 测试.符号链接 {
-				if 错误 := 操作系统包.符号链接(文件, 文件路径包.合并(工作区根, "note.txt")); 错误 != nil {
-					测试器.报告致命错误(错误)
-				}
+				创建测试符号链接(测试器, 文件, 文件路径包.合并(工作区根, "note.txt"))
 			}
 			if 测试.相对 {
 				路径 = "note.txt"
@@ -108,10 +106,15 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 					测试器.格式化创建错误("未绑定工作区时丢失工具定义: %d", len(请求.工具集))
 				}
 				if 测试.附加 {
+					主目录JSON, 主目录编码错误 := JSON包.序列化(实际根)
+					其他目录JSON, 其他目录编码错误 := JSON包.序列化(实际其他)
+					if 主目录编码错误 != nil || 其他目录编码错误 != nil {
+						测试器.格式化创建错误("工作区路径编码失败: %v %v", 主目录编码错误, 其他目录编码错误)
+					}
 					已找到 := false
 					for _, 消息 := range 请求.消息集 {
-						if 消息.角色 == "user" && 字节包.包含([]byte(消息.内容), []byte(实际根)) &&
-							字节包.包含([]byte(消息.内容), []byte(实际其他)) {
+						if 消息.角色 == "user" && 字节包.包含([]byte(消息.内容), 主目录JSON) &&
+							字节包.包含([]byte(消息.内容), 其他目录JSON) {
 							已找到 = true
 						}
 					}
@@ -175,7 +178,7 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 				要求成功(测试器, 当前对象.调用(测试器, "model.update", map[string]any{"id": 消息标识, "provider_id": 已有.供应商标识, "display_name": "类型元数据", "remote_model_id": "remote-model", "enabled": true, "context_window": 1000000, "capabilities": 测试.能力集, "model_type": 测试.模型类型集}))
 			}
 			参数 := map[string]any{"model_id": 消息标识, "stream": 测试.流, "content": 消息内容块集("读取指定目标")}
-			if 测试.边界 {
+			if 测试.已绑定工作区 {
 				创建 := map[string]any{"name": "项目", "root_path": 工作区根}
 				if 测试.附加 {
 					创建["other_paths"] = []string{外部}
@@ -204,7 +207,7 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 				if 错误 != nil {
 					测试器.报告致命错误(错误)
 				}
-				if 快照.目标 == nil || 快照.目标.路径 != 已解析 || 快照.目标.范围内工作区 != 测试.内部 || (快照.工作区 != nil) != 测试.边界 {
+				if 快照.目标 == nil || 快照.目标.路径 != 已解析 || 快照.目标.范围内工作区 != 测试.内部 || (快照.工作区 != nil) != 测试.已绑定工作区 {
 					测试器.格式化报告致命错误("审批目标不准确: %s", 事件.审批.请求)
 				}
 				if 结果集.加载() != 0 {
@@ -257,7 +260,7 @@ func Test文件工具集独立所属工作区通过标准输入输出(测试器 
 	}
 }
 
-// 写入文件工具响应 用同一响应内容覆盖 JSON 与完整 SSE 工具参数的真实适配调用链。
+// writeFileToolResponse 用同一响应内容覆盖 JSON 与完整 SSE 工具参数的真实适配调用链。
 func 写入文件工具响应(测试器 *测试包.测试器, 当前响应写入器 HTTP包.响应写入器, 流 bool, 内容 map[string]any, 原因 string) {
 	测试器.标记测试辅助函数()
 	选项 := map[string]any{"index": 0, "finish_reason": 原因}

@@ -61,6 +61,9 @@ func Test辅助审批通过标准输入输出(测试器 *测试包.测试器) {
 			case 测试用例.高风险:
 				工具名称 = "run_command"
 				参数 = map[string]any{"command": []string{"/usr/bin/touch", 标记}, "sandbox_permissions": "require_escalated", "justification": "受控审批验证"}
+				if 运行时包.目标操作系统 == "windows" {
+					参数["command"] = []string{文件路径包.合并(操作系统包.获取环境变量("SystemRoot"), "System32", "cmd.exe"), "/d", "/c", "echo", "approval-probe"}
+				}
 			case 创建目录:
 				工具名称, 沙箱, 意图 = "run_command", 工具包.沙箱工作区写入, "请创建 reviewed-dir 目录。"
 				标记 = 文件路径包.合并(根, "reviewed-dir")

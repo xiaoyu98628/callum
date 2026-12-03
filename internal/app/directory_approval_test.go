@@ -41,9 +41,7 @@ func TestConversationDirectoryApprovalThroughStdio(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, "escape")
-	if err := os.Symlink(outside, link); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, link)
 	created := filepath.Join(root, "new.txt")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

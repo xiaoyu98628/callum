@@ -5,6 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +17,16 @@ import (
 	"github.com/xiaoyu98628/callum/internal/tool/policy"
 	"github.com/xiaoyu98628/callum/internal/tool/registry"
 )
+
+func testSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("当前 Windows 账户缺少创建符号链接权限，此分支未验证")
+		}
+		t.Fatal(err)
+	}
+}
 
 func TestWorkspaceToolsAndPermissionBoundary(t *testing.T) {
 	dir := t.TempDir()
@@ -241,9 +254,7 @@ func TestPreparedTargetCannotBeRedirected(t *testing.T) {
 			}
 			if kind == "symlink" {
 				link := filepath.Join(root, "link")
-				if err := os.Symlink(path, link); err != nil {
-					t.Fatal(err)
-				}
+				testSymlink(t, path, link)
 				path = link
 			}
 			r := registry.New()
@@ -272,6 +283,14 @@ func TestPreparedTargetCannotBeRedirected(t *testing.T) {
 			switch kind {
 			case "directory", "workspace":
 				if err := os.Rename(root, root+"-original"); err != nil {
+					if runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(5)) || errors.Is(err, syscall.Errno(32))) {
+						// Windows 固定目录句柄已阻止重命名，继续确认原目标可读。
+						result, executeErr := e.Execute(t.Context(), p, p.Hash())
+						if executeErr != nil || !strings.Contains(string(result.Output), "original") {
+							t.Fatalf("目录替换被系统阻止后原目标不可读: %s %v", result.Output, executeErr)
+						}
+						return
+					}
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { os.RemoveAll(root + "-original") })
@@ -321,9 +340,7 @@ func TestDirectorySearchStaysWithinApprovedTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(sibling, filepath.Join(directory, "outside-link")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, sibling, filepath.Join(directory, "outside-link"))
 	r := registry.New()
 	for _, instance := range filesystem.Tools(tool.ProtectedData{}) {
 		if err := r.Register(instance); err != nil {

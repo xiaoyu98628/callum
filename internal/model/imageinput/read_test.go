@@ -10,6 +10,19 @@ import (
 	"github.com/xiaoyu98628/callum/internal/model"
 )
 
+func imageFileInfo(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, statErr := file.Stat()
+	if err := errors.Join(statErr, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
 func TestImageFileReadRejectsReplacementAndCancellation(t *testing.T) {
 	dir := t.TempDir()
 	path, replacement := filepath.Join(dir, "input.png"), filepath.Join(dir, "replacement.png")
@@ -18,10 +31,7 @@ func TestImageFileReadRejectsReplacementAndCancellation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	expected, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	expected := imageFileInfo(t, path)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -43,10 +53,7 @@ func TestImageFileGrowthPreservesLimitError(t *testing.T) {
 	if err := os.WriteFile(path, []byte("image"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	expected, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	expected := imageFileInfo(t, path)
 	// 同一文件在大小检查后增长，仍由实际读取上限拒绝，不改成普通读取错误。
 	if err := os.WriteFile(path, make([]byte, MaxSourceBytes+1), 0600); err != nil {
 		t.Fatal(err)

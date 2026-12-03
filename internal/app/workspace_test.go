@@ -30,9 +30,7 @@ func TestWorkspaceFoldersPersistAcrossRestart(t *testing.T) {
 
 	root, other := t.TempDir(), t.TempDir()
 	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(other, alias); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, other, alias)
 	params := map[string]any{"name": "多目录", "root_path": root, "other_paths": []string{other, alias}}
 	if frame := p.call(t, "workspace.create", params); frame.Error == nil || frame.Error.Code != -32602 {
 		t.Fatalf("没有拒绝指向同一目录的路径: %+v", frame)
@@ -105,9 +103,7 @@ func TestWorkspaceFolderEditingThroughStdio(t *testing.T) {
 		t.Fatalf("旧目录快照覆盖了新设置: %+v", frame)
 	}
 	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(other, alias); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, other, alias)
 	change["expected_folders"], change["other_paths"] = []string{other, added}, []string{alias}
 	if frame := p.call(t, "workspace.update", change); frame.Error == nil || frame.Error.Code != -32602 {
 		t.Fatalf("接受了重复目录身份: %+v", frame)

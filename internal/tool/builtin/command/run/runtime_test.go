@@ -305,6 +305,13 @@ func TestBundledGit(t *testing.T) {
 		if !strings.Contains(success(t, tool.SandboxReadOnly, "log", "-1", "--format=%s"), "controlled commit") {
 			t.Fatal("无法读取提交")
 		}
+		nested := filepath.Join(repo, "nested")
+		if err := os.Mkdir(nested, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(success(t, tool.SandboxReadOnly, "-C", nested, "rev-parse", "--show-toplevel")); !strings.EqualFold(filepath.Clean(got), filepath.Clean(repo)) {
+			t.Fatalf("授权目录内无法向上发现仓库: %s", got)
+		}
 		if err := os.WriteFile(file, []byte("after\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -343,7 +350,7 @@ func TestBundledGit(t *testing.T) {
 			}
 		}
 		clone := filepath.Join(t.TempDir(), "local clone")
-		success(t, tool.SandboxFullAccess, "clone", "--no-local", "--no-hardlinks", repo, clone)
+		success(t, tool.SandboxFullAccess, "-c", "core.autocrlf=false", "clone", "--no-local", "--no-hardlinks", repo, clone)
 		if data, err := os.ReadFile(filepath.Join(clone, "tracked.txt")); err != nil || string(data) != "before\n" {
 			t.Fatalf("本地克隆内容错误: %q %v", data, err)
 		}

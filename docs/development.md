@@ -22,14 +22,23 @@ go test -mod=readonly ./internal/tool/builtin/command/run ./internal/agent/servi
 $env:CALLUM_TEST_RUNTIME_DIR = 'C:\Temp\callum-windows-validation\runtimes'
 $env:CALLUM_TEST_SKILLS_DIR = 'C:\Temp\callum-windows-validation\skills'
 go test -mod=readonly ./internal/tool/builtin/command/run -run '^TestBundledInterpreters$' -count=1 -timeout=150s -v
-go test -mod=readonly ./internal/app -run '^TestBundledOfficeSkillsThroughAgentAndFollowUp/spreadsheets$' -parallel=1 -count=1 -timeout=180s -v
+go test -mod=readonly ./internal/tool/builtin/command/run -run '^TestBundledGit$' -count=1 -timeout=5m -v
+go test -mod=readonly ./internal/app -run '^TestBundledOfficeSkillsThroughAgentAndFollowUp$' -parallel=1 -count=1 -timeout=10m -v
 Remove-Item Env:CALLUM_TEST_RUNTIME_DIR
 Remove-Item Env:CALLUM_TEST_SKILLS_DIR
 ```
 
-本次命令包、Agent 服务、PowerShell/cmd、真实 Python、文件／网络边界、NULL DACL、并发授权、ACL 继承与恢复的定向原生测试通过。真实 XLSX 附件解析与追问使用隔离资源和模拟模型通过，不包含真实供应商请求。真实 Node 主进程及继承标准流的子进程通过；默认捕获子进程输出的管道仍有挂起问题。Git `--version` 通过，`TestBundledGit` 的 HTTPS 辅助程序当前目录访问失败，后续仓库操作未继续验证。
+Windows x64 已完成命令包、Agent 服务、PowerShell/cmd、真实 Python、文件／网络边界、NULL DACL、并发授权、ACL 继承与恢复的定向原生验证。DOCX、XLSX、PPTX 的真实附件解析、追问和工作目录清理使用隔离资源及模拟模型验证，不包含真实供应商请求。真实 Node 主进程及继承标准流的子进程通过；同步捕获、异步双流与 fork IPC 仍会超时。客户端已有 libuv 补丁构建脚本，本机缺少 VS C++、Windows SDK 和 NASM，尚未构建或替换 Node。
 
-`go vet -mod=readonly ./...`、`go fix -mod=readonly -diff ./...`、规定的无 CGo 构建、Windows x64／ARM64 release 构建及格式／差异检查通过。完整 `go test -mod=readonly ./...` 未通过，涉及符号链接权限、文件工具、图片读取、句柄断言及应用用例超时；不能据此声称全量检查通过。`scripts/check-race.sh` 因缺少可用 C 编译器未完成，ARM64 仅交叉构建，尚待实机验收。
+图片读取改为从持有的句柄取得身份，避免 Windows 路径 Stat 延迟加载标识。新目录补丁从固定目录句柄取得权限句柄，保留私有 DACL。Git 在空目录向上发现仓库时原先会访问未授权父目录；沙箱现在根据实际读取根设置 `GIT_CEILING_DIRECTORIES`，首个空项禁止重新解析祖先，父路径统一使用正斜杠。真实 Git 的版本、HTTPS EOF、LFS、资源路径、仓库操作和 Python 子进程六个分项全部通过；仓库组含子目录发现、只读索引和写入保护及本地 clone，父目录权限保持原有边界。随后串行复跑的 DOCX、XLSX、PPTX 附件链路也全部通过，三项各约 30–34 秒，包含两轮工具调用与工作目录清理。
+
+本轮 Windows x64 的 `go vet -mod=readonly ./...`、`go fix -mod=readonly -diff ./...`、无 CGo 构建、帮助入口、格式及差异检查通过。后端按以下命令串行回归，48 个有测试的包全部通过，26 个包无测试文件；当前账户缺少创建符号链接权限的分支明确跳过。修正的测试包括 Windows 原生关闭句柄错误、JSON 路径转义、平台命令及目录句柄阻止重命名的情形。长历史用例完整执行 420 个工具步骤并检查重启恢复；30 秒仅限制同一运行没有新事件的等待，总耗时由测试包超时约束。
+
+```powershell
+go test -mod=readonly ./... -p=1 -parallel=1 -count=1 -timeout=10m
+```
+
+原生 AppContainer 测试共用按账户命名的 ACL 互斥量，命令包、真实运行时和附件组应串行执行，避免多组测试竞争导致时序失败。`scripts/check-race.sh` 在 `CGO_ENABLED=1` 下仍因缺少 C 编译器而未完成，本轮没有安装工具链；不能把非竞态回归当作竞态检查通过。Windows ARM64 尚待实机验收，本轮未复验其交叉构建。
 
 桌面类型检查、lint、构建及基础页面接入通过。项目写入审批页面用例在默认 10 秒轮询断言下超时，当时工具仍在执行；使用临时 90 秒断言等待配置后通过，测试主体用时 17.1 秒，受控测试文件未修改。完整运行时 ACL 处理有明显开销。客户端全量测试未通过，原生整组复跑出现并发启动和对话集成失败后结束，未完成全套验收。
 
@@ -37,11 +46,11 @@ Windows 命令的权限预算与恢复规则见 [非交互命令执行](tools-an
 
 ### macOS 宿主上的 Windows 修复与待验收
 
-权限回收改为先扫描当前目录树，再补查恢复记录中未覆盖的路径，同一次回收按卷、文件标识与创建时间复用已完成的 ACL 处理，重叠根和恢复路径仍重新打开以核对对象；仍覆盖新建、改名和被替换的对象，并保留其他执行的 SID。全部回收路径共用 65,536 个实际文件身份的资源边界，30 秒清理预算同时约束互斥等待、目录扫描与逐项处理。失败保留恢复记录，后续启动继续恢复。文件属性与身份复用同一次句柄查询，减少重复系统调用。这些调整尚待 Windows x64 原生验证和耗时测量，不代表已解决全部性能问题。
+此处保留后续修复的来由与链接锚点。权限回收先扫描当前目录树，再补查恢复记录中未覆盖的路径，同一次回收按卷、文件标识与创建时间复用已完成的 ACL 处理，重叠根和恢复路径仍重新打开以核对对象；覆盖新建、改名和被替换的对象，并保留其他执行的 SID。全部回收路径共用 65,536 个实际文件身份的资源边界，30 秒清理预算同时约束互斥等待、目录扫描与逐项处理。失败保留恢复记录，后续启动继续恢复。文件属性与身份复用同一次句柄查询。这些取消、重叠目录、路径替换、资源边界和权限保留用例现已在 Windows x64 原生通过；完整运行时的 ACL 准备仍有明显开销。
 
 `TestBundledNodePipes` 独立覆盖同步捕获、异步双流和 fork IPC，输出实际 Node/libuv 版本；外层执行超时负责回收整个进程树，不能依赖卡在管道创建中的 Node 自身超时。当前 Node 26.13.0 的 [libuv 版本为 1.52.1](https://github.com/nodejs/node/blob/v26.13.0/deps/uv/include/uv/version.h)，上游已在 [AppContainer 管道修复](https://github.com/libuv/libuv/pull/5181) 中改用容器内的 `LOCAL` 管道命名空间。本次没有替换客户端运行时，Windows 管道兼容问题继续保留；更新 Go 服务不能替代 Node 内部修复。
 
-`TestBundledGit` 将版本、HTTPS 辅助程序、LFS、资源路径、仓库操作与 Python 子进程分别验证，某个子测试失败不会跳过其余独立检查。`TestWindowsSandboxPathResolution` 在相同 AppContainer 内检查当前目录、DOS/NT 最终路径和长路径 API，帮助区分工具资源与系统路径解析失败；不通过扩大父目录或系统对象权限规避问题。Git 目录访问的根因和修复仍需 Windows 实机证据。
+`TestBundledGit` 将版本、HTTPS 辅助程序、LFS、资源路径、仓库操作与 Python 子进程分别验证，某个子测试失败不会跳过其余独立检查。仓库用例覆盖子目录向上发现、只读 status 不刷新索引、diff 退出码、只读 add 被拒及本地 clone；clone 显式固定换行策略，避免受宿主 CRLF 设置影响。`TestWindowsSandboxPathResolution` 在同一 AppContainer 内复核当前目录、固定句柄的 DOS/NT 最终路径、Git 使用的目录句柄及子进程目录继承。长名展开需要未授权祖先访问时允许明确拒绝，不通过扩大父目录或系统对象权限规避问题。
 
 在前述独立运行时目录准备完成后，可单独运行这些回归；已知不兼容应保留失败，不将继承标准流的通过结果替代管道验收：
 
@@ -51,7 +60,7 @@ go test -mod=readonly ./internal/tool/builtin/command/run -run '^(TestBundledNod
 
 macOS 上的 Windows 交叉构建和测试编译仅验证静态兼容性；Windows 原生测试及性能验收需要分别记录。
 
-本轮在 macOS ARM64 通过命令包、运行时资源和 Agent 服务定向测试，包含独立临时目录下的随附 Node 管道／IPC 与 Git 分项测试；`go vet`、`go fix -diff`、`scripts/check-race.sh`、无 CGo 构建、格式与差异检查通过。Windows x64 的命令包静态检查、服务交叉构建和测试程序编译通过，新增 Windows 原生用例尚未执行。本轮未替换桌面客户端的随附服务或 Node/Git 资源，原有 Windows 兼容缺口仍按上文保留。
+上述调整此前只在 macOS 上执行定向检查、Windows 交叉构建与测试编译；当前 Windows x64 的实测状态以上方记录为准。本轮不替换桌面客户端的随附服务或 Node/Git 资源。
 
 ## 模块职责
 

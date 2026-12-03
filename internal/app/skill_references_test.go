@@ -84,6 +84,10 @@ func TestSkillReferencesThroughSendResendAndRestart(t *testing.T) {
 		t.Fatalf("模型引用格式错误: %s", joined)
 	}
 	var seen bool
+	encodedPath, err := json.Marshal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, request := range requests {
 		var parsed struct {
 			Messages []struct {
@@ -94,7 +98,7 @@ func TestSkillReferencesThroughSendResendAndRestart(t *testing.T) {
 			continue
 		}
 		for _, message := range parsed.Messages {
-			if strings.Contains(message.Content, `"skills":[`) && strings.Contains(message.Content, path) {
+			if strings.Contains(message.Content, `"skills":[`) && strings.Contains(message.Content, string(encodedPath)) {
 				seen = true
 			}
 		}

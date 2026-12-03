@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,7 +59,7 @@ func TestChildProcessClose(t *testing.T) {
 					t.Errorf("重复关闭应复用结果，停止调用次数 %d", stops)
 				}
 				for _, f := range []*os.File{p.in, p.out} {
-					if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+					if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) && !(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(6))) {
 						t.Errorf("关闭后管道仍可访问: %v", err)
 					}
 				}

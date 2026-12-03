@@ -16,7 +16,7 @@ Electron 桌面客户端位于独立的 `callum-desktop` 仓库。
 MCP 支持本地 stdio 和远程 Streamable HTTP，远端 OAuth 由 Go 服务在本机完成。图片输出、音视频输入输出及插件属于后续规划。
 - 运行中的会话支持后续消息排队与引导，队列、附件和执行归属持久化。
 
-Windows x64 已完成 AppContainer 命令、Python、XLSX 附件解析与追问的定向原生验证，保留审批和文件／网络隔离。Node 默认子进程管道、Git 辅助程序及完整回归仍有缺口；Windows ARM64 仅完成构建，尚待实机验收。实际通过项与限制见 [Windows 原生验证](docs/development.md#windows-原生验证)。
+Windows x64 已完成 AppContainer 基础命令、Python 与 Office 附件解析和追问的定向原生验证，保留审批和文件／网络隔离。图片身份检查、新目录补丁及 Git 仓库发现边界已针对 Windows 修复；Node 默认子进程管道仍有运行时兼容缺口，Windows ARM64 尚待实机验收。当前回归结果与限制见 [Windows 原生验证](docs/development.md#windows-原生验证)。
 
 ## 快速启动
 
@@ -54,7 +54,7 @@ go run ./cmd/callum
 
 ## 中文代码对照
 
-中文对照统一存放在 `docs/code-zh/`，按源文件相对路径一一对应，并在原文件名后追加 `.md`。例如 `internal/agent/service/loop.go` 对应 `docs/code-zh/internal/agent/service/loop.go.md`。当前覆盖全部 441 个 Go 文件（含测试和平台实现），以及检查脚本和 OAuth 回调页面，共 443 份代码对照、55,633 行原代码。每份对应文件只放翻译代码；翻译规则和完整文件导航集中维护在[中文代码对照说明](docs/code-zh/README.md)中。
+中文对照统一存放在 `docs/code-zh/`，按源文件相对路径一一对应，并在原文件名后追加 `.md`。例如 `internal/agent/service/loop.go` 对应 `docs/code-zh/internal/agent/service/loop.go.md`。当前覆盖全部 441 个 Go 文件（含测试和平台实现），以及检查脚本和 OAuth 回调页面，共 443 份代码对照、56,173 行原代码。每份对应文件只放翻译代码；翻译规则和完整文件导航集中维护在[中文代码对照说明](docs/code-zh/README.md)中。
 
 ## 协作
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/xiaoyu98628/callum/internal/tool"
@@ -62,7 +64,7 @@ func TestFixedHandleOwnershipAndCancellation(t *testing.T) {
 				t.Fatalf("重复关闭失败: %v", err)
 			}
 			if test.kind == fileaccess.File {
-				if _, err := handle.File().Stat(); !errors.Is(err, os.ErrClosed) {
+				if _, err := handle.File().Stat(); !errors.Is(err, os.ErrClosed) && !(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(6))) {
 					t.Fatalf("固定文件未关闭: %v", err)
 				}
 			} else if _, err := handle.Root().Stat("."); err == nil {

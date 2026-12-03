@@ -10,15 +10,28 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/xiaoyu98628/callum/internal/config"
 	"github.com/xiaoyu98628/callum/internal/credentials/credentialstest"
 )
+
+func testSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skip("当前 Windows 账户缺少创建符号链接权限，此分支未验证")
+		}
+		t.Fatal(err)
+	}
+}
 
 type wireFrame struct {
 	ID     string          `json:"id"`

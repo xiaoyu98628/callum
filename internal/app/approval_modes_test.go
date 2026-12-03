@@ -60,6 +60,9 @@ func TestAssistedApprovalThroughStdio(t *testing.T) {
 			case tc.highRisk:
 				toolName = "run_command"
 				args = map[string]any{"command": []string{"/usr/bin/touch", marker}, "sandbox_permissions": "require_escalated", "justification": "受控审批验证"}
+				if runtime.GOOS == "windows" {
+					args["command"] = []string{filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"), "/d", "/c", "echo", "approval-probe"}
+				}
 			case mkdir:
 				toolName, sandbox, intent = "run_command", tool.SandboxWorkspaceWrite, "请创建 reviewed-dir 目录。"
 				marker = filepath.Join(root, "reviewed-dir")

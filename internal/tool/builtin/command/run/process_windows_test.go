@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,7 +83,7 @@ func TestWindowsSandboxPathResolution(t *testing.T) {
 	const probeArgument = "callum-path-probe"
 	if len(os.Args) > 1 && os.Args[len(os.Args)-1] == probeArgument {
 		// 用同一测试程序在 AppContainer 内检查 Git 依赖的路径 API。
-		// 仅报告固定 API 名和系统错误，不输出用户目录或扩大父目录读取权限。
+		// 仅在测试临时目录内复核路径一致性，不扩大父目录读取权限。
 		file, err := os.Open(".")
 		if err != nil {
 			t.Fatal(err)
@@ -104,9 +105,44 @@ func TestWindowsSandboxPathResolution(t *testing.T) {
 		if _, err := windows.GetCurrentDirectory(uint32(len(buffer)), &buffer[0]); err != nil {
 			t.Fatal("current_directory:", err)
 		}
+		cwdPath := windows.UTF16ToString(buffer)
+		if expected := os.Getenv("CALLUM_EXPECTED_CWD"); expected != "" && !strings.EqualFold(expected, cwdPath) {
+			t.Fatalf("子进程当前目录不匹配: expected=%q actual=%q", expected, cwdPath)
+		}
+		wide, err := windows.UTF16PtrFromString(cwdPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handle, err := windows.CreateFile(wide, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			t.Fatal("git_directory_handle:", err)
+		}
+		gitBuffer := make([]uint16, 260)
+		_, pathErr := windows.GetFinalPathNameByHandle(handle, &gitBuffer[0], uint32(len(gitBuffer)), 0)
+		closeErr := windows.CloseHandle(handle)
+		if pathErr != nil || closeErr != nil {
+			t.Fatalf("git_final_path: %v %v", pathErr, closeErr)
+		}
+		gitPath := strings.TrimPrefix(windows.UTF16ToString(gitBuffer), `\\?\`)
+		if !strings.EqualFold(filepath.Clean(gitPath), filepath.Clean(cwdPath)) {
+			t.Errorf("git_final_path 不匹配: cwd=%q result=%q", cwdPath, gitPath)
+		}
 		cwd := append([]uint16(nil), buffer...)
 		if _, err := windows.GetLongPathName(&cwd[0], &buffer[0], uint32(len(buffer))); err != nil {
-			t.Error("long_path:", err)
+			if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				t.Error("long_path:", err)
+			}
+		} else if !strings.EqualFold(windows.UTF16ToString(buffer), cwdPath) {
+			t.Error("long_path 返回了其他目录")
+		}
+		// 长名展开需要未授权祖先的目录访问；实际目标由固定句柄查询验证。
+		// 子进程还必须保留父进程的当前目录，不依赖读取祖先目录。
+		if os.Getenv("CALLUM_EXPECTED_CWD") == "" {
+			child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestWindowsSandboxPathResolution$", probeArgument)
+			child.Env = append(os.Environ(), "CALLUM_EXPECTED_CWD="+cwdPath)
+			if output, err := child.CombinedOutput(); err != nil {
+				t.Fatalf("子进程路径 API 不兼容: %s %v", output, err)
+			}
 		}
 		return
 	}
@@ -148,5 +184,51 @@ func TestWindowsRejectsDeviceDriveRelativeAndAlternateStreams(t *testing.T) {
 	}
 	if err := validateExecutablePath(`C:\Program Files\tool.exe`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsGitDiscoveryCeiling(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bound := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cwd", true: "workspace"}[bound], func(t *testing.T) {
+			root := t.TempDir()
+			cwd := filepath.Join(root, "nested")
+			if err := os.Mkdir(cwd, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var scope tool.Scope
+			discoveryRoot := cwd
+			if bound {
+				scope = tool.Scope{ID: "ceiling-workspace", RootPath: root}
+				discoveryRoot = root
+			}
+			instance := New(os.Environ(), tool.ProtectedData{Directory: t.TempDir()}).(*commandTool)
+			raw, err := json.Marshal(arguments{Command: []string{executable}, Cwd: cwd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call, err := instance.PrepareWithPermissions(t.Context(), scope, raw, tool.ExecutionPermissions{SandboxMode: tool.SandboxReadOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := call.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			fixed := call.(*invocation).fixed
+			want := ";" + filepath.ToSlash(filepath.Dir(discoveryRoot))
+			if got := environmentValue(fixed.environment, "GIT_CEILING_DIRECTORIES"); got != want {
+				t.Fatalf("Git 发现边界未绑定真实授权目录: got=%q want=%q", got, want)
+			}
+			for _, root := range fixed.sandboxState.journal.Roots {
+				if strings.EqualFold(root.Path, filepath.Dir(discoveryRoot)) {
+					t.Fatal("仓库发现边界扩大了父目录授权")
+				}
+			}
+		})
 	}
 }

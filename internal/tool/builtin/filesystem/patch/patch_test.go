@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -276,6 +278,13 @@ func TestPatchRefusesReplacedTargetsAndVersionChanges(t *testing.T) {
 				patchTestWrite(t, path, "user changes")
 			case "parent":
 				if err := os.Rename(dir, dir+"-old"); err != nil {
+					if runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(5)) || errors.Is(err, syscall.Errno(32))) {
+						result, executeErr := e.Execute(t.Context(), p, p.Hash())
+						if executeErr != nil || result.Outcome != tool.OutcomeApplied || patchTestRead(t, path) != "head\nnew\ntail\n" {
+							t.Fatalf("目录替换被系统阻止后原补丁失败: %s %v", result.Output, executeErr)
+						}
+						return
+					}
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = os.RemoveAll(dir + "-old") })
@@ -548,6 +557,15 @@ func TestPatchDoesNotContinueThroughReplacedCreatedParent(t *testing.T) {
 	ctx := &replaceCreatedPatchParent{Context: t.Context(), dir: dir}
 	result, err := inv.Execute(ctx)
 	if ctx.err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(ctx.err, syscall.Errno(5)) || errors.Is(ctx.err, syscall.Errno(32))) {
+			if !errors.Is(err, ctx.err) || result.Outcome != tool.OutcomePartial {
+				t.Fatalf("目录替换被系统阻止后丢失中断事实: %s %v", result.Output, err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "created", "nested")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("目录替换失败后仍继续创建: %v", statErr)
+			}
+			return
+		}
 		t.Fatal(ctx.err)
 	}
 	if !errors.Is(err, tool.ErrDenied) || result.Outcome != tool.OutcomePartial || !ctx.changed {

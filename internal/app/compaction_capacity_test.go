@@ -46,16 +46,21 @@ func capacitySettings(t *testing.T, rt *Runtime, enabled bool, budget int64) {
 
 func capacityTerminal(t *testing.T, rt *Runtime, sub *events.Subscription, id string) agent.Event {
 	t.Helper()
-	// 最长场景执行 420 个实际工具步骤；并行竞态检查保留 30 秒等待预算。
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	// 最长场景包含 420 个持久化工具步骤。30 秒约束本次运行没有新事件
+	// 的等待；总运行时间由 go test 的包超时约束，不能误当作执行总时限。
 	for {
-		event, err := sub.Next(ctx)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		var event agent.Event
+		var err error
+		for {
+			event, err = sub.Next(ctx)
+			if err != nil || event.RunID == id {
+				break
+			}
+		}
+		cancel()
 		if err != nil {
 			t.Fatal(err)
-		}
-		if event.RunID != id {
-			continue
 		}
 		if event.Type == "approval.requested" {
 			t.Fatal("出现非预期审批")
