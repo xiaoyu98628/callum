@@ -78,6 +78,55 @@ func TestWindowsSystemShellsInAppContainer(t *testing.T) {
 
 func TestWindowsJobCleanup(t *testing.T) { testProcessTree(t) }
 
+func TestWindowsSandboxPathResolution(t *testing.T) {
+	const probeArgument = "callum-path-probe"
+	if len(os.Args) > 1 && os.Args[len(os.Args)-1] == probeArgument {
+		// 用同一测试程序在 AppContainer 内检查 Git 依赖的路径 API。
+		// 仅报告固定 API 名和系统错误，不输出用户目录或扩大父目录读取权限。
+		file, err := os.Open(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := file.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		buffer := make([]uint16, 32768)
+		for _, tc := range []struct {
+			name  string
+			flags uint32
+		}{{"final_path_dos", 0}, {"final_path_nt", 2}} {
+			if _, err := windows.GetFinalPathNameByHandle(windows.Handle(file.Fd()), &buffer[0], uint32(len(buffer)), tc.flags); err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		}
+		if _, err := windows.GetCurrentDirectory(uint32(len(buffer)), &buffer[0]); err != nil {
+			t.Fatal("current_directory:", err)
+		}
+		cwd := append([]uint16(nil), buffer...)
+		if _, err := windows.GetLongPathName(&cwd[0], &buffer[0], uint32(len(buffer))); err != nil {
+			t.Error("long_path:", err)
+		}
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := prepareWindowsSandbox(t, t.TempDir(), t.TempDir(), []string{executable, "-test.run=^TestWindowsSandboxPathResolution$", probeArgument}, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	result, executeErr := p.Execute(ctx)
+	if executeErr != nil {
+		t.Fatalf("路径 API 探针执行失败: %s %v", result.Output, executeErr)
+	}
+	report := decodeReport(t, result)
+	if report.ExitCode == nil || *report.ExitCode != 0 || !report.CleanupComplete {
+		t.Fatalf("AppContainer 路径解析不兼容: %s", result.Output)
+	}
+}
+
 func TestWindowsNullDeviceInAppContainer(t *testing.T) {
 	helper := buildHelper(t)
 	p := prepareWindowsSandbox(t, t.TempDir(), t.TempDir(), []string{helper, "write", os.DevNull}, false)

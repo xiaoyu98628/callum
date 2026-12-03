@@ -181,10 +181,15 @@ func sandboxPathIdentity(path string) (identity string, retErr error) {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return "", tool.ErrDenied
 	}
-	return fileIdentity(file, nil)
+	return windowsFileIdentity(info), nil
 }
 
 func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (retErr error) {
+	return updateSandboxACLWithVisits(entry, sid, remove, nil)
+}
+
+// 回收记录按卷、文件标识和创建时间去重，避免路径替换或文件标识复用命中旧结果。
+func updateSandboxACLWithVisits(entry sandboxACLEntry, sid *windows.SID, remove bool, visited map[string]struct{}) (retErr error) {
 	file, err := openSandboxACLPath(entry.Path)
 	if remove && (errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)) {
 		return nil
@@ -192,7 +197,13 @@ func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (ret
 	if err != nil {
 		return err
 	}
-	defer func() { retErr = errors.Join(retErr, file.Close()) }()
+	var visitKey string
+	defer func() {
+		retErr = errors.Join(retErr, file.Close())
+		if retErr == nil && remove && visited != nil {
+			visited[visitKey] = struct{}{}
+		}
+	}()
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
 		return err
@@ -204,12 +215,19 @@ func updateSandboxACL(entry sandboxACLEntry, sid *windows.SID, remove bool) (ret
 	if !remove && directory != entry.Directory {
 		return tool.ErrConflict
 	}
-	identity, err := fileIdentity(file, nil)
-	if err != nil {
-		return err
-	}
+	// 属性与身份来自同一次句柄查询，不为身份再发起系统调用。
+	identity := windowsFileIdentity(info)
 	if !remove && entry.Identity != "" && identity != entry.Identity {
 		return tool.ErrConflict
+	}
+	if remove && visited != nil {
+		visitKey = fmt.Sprintf("%s:%d:%d", identity, info.CreationTime.HighDateTime, info.CreationTime.LowDateTime)
+		if _, ok := visited[visitKey]; ok {
+			return nil
+		}
+		if len(visited) >= maxSandboxEntries {
+			return &tool.ResourceLimitError{Resource: "Windows 沙箱 ACL 回收对象数", Actual: len(visited) + 1, Limit: maxSandboxEntries}
+		}
 	}
 	sd, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {

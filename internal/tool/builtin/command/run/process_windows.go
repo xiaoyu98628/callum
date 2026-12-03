@@ -273,5 +273,9 @@ func fileIdentity(file *os.File, _ os.FileInfo) (string, error) {
 	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
 		return "", errors.Join(tool.ErrUnavailable, err)
 	}
-	return fmt.Sprintf("%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
+	return windowsFileIdentity(info), nil
+}
+
+func windowsFileIdentity(info windows.ByHandleFileInformation) string {
+	return fmt.Sprintf("%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
 }

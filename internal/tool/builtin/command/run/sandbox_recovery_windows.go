@@ -217,38 +217,11 @@ func (s *sandboxState) cleanup() error {
 			s.profileOwned = false
 		}
 		if s.aclTouched {
-			// 取消后仍需完成自有权限回收；等待其他执行释放互斥量有独立预算。
+			// 取消后仍需完成自有权限回收；锁等待与遍历共用独立清理预算。
 			cleanupCtx, cancel := context.WithTimeout(s.cleanupContext, 30*time.Second)
 			defer cancel()
 			err = errors.Join(err, withSandboxACLLock(cleanupCtx, func() error {
-				var cleanupErr error
-				for _, entry := range s.journal.Entries {
-					cleanupErr = errors.Join(cleanupErr, updateSandboxACL(entry, s.sid, true))
-				}
-				// 新建及项目内改名的对象可能继承 SID；进程树结束后统一回收。
-				roots := append([]sandboxRoot(nil), s.journal.Roots...)
-				roots = append(roots, sandboxRoot{Path: s.journal.Temporary}, sandboxRoot{Path: s.journal.ProtectedDirectory})
-				for _, root := range roots {
-					if root.Ambient {
-						continue
-					}
-					visited := 0
-					walkErr := filepath.WalkDir(root.Path, func(path string, entry fs.DirEntry, walkErr error) error {
-						if errors.Is(walkErr, os.ErrNotExist) {
-							return nil
-						}
-						if walkErr != nil {
-							return walkErr
-						}
-						visited++
-						if visited > maxSandboxEntries {
-							return tool.ErrLimit
-						}
-						return updateSandboxACL(sandboxACLEntry{Path: path, Directory: entry.IsDir()}, s.sid, true)
-					})
-					cleanupErr = errors.Join(cleanupErr, walkErr)
-				}
-				return cleanupErr
+				return s.removeACLs(cleanupCtx)
 			}))
 		}
 		if err != nil {
@@ -280,6 +253,49 @@ func (s *sandboxState) cleanup() error {
 		s.active = false
 	}
 	return nil
+}
+
+// removeACLs 先按当前目录树移除继承权限，再补查原始路径，按实际文件身份去重。
+// 进程树已经结束；父目录先清理，避免后续新建对象继续继承本次 SID。
+func (s *sandboxState) removeACLs(ctx context.Context) error {
+	visited := make(map[string]struct{})
+	remove := func(path string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return updateSandboxACLWithVisits(sandboxACLEntry{Path: path}, s.sid, true, visited)
+	}
+	roots := append([]sandboxRoot(nil), s.journal.Roots...)
+	roots = append(roots, sandboxRoot{Path: s.journal.Temporary}, sandboxRoot{Path: s.journal.ProtectedDirectory})
+	var cleanupErr error
+	for _, root := range roots {
+		if root.Ambient || root.Path == "" {
+			continue
+		}
+		walkErr := filepath.WalkDir(root.Path, func(path string, _ fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			if walkErr != nil {
+				return walkErr
+			}
+			return remove(path)
+		})
+		cleanupErr = errors.Join(cleanupErr, walkErr)
+		if ctx.Err() != nil || errors.Is(walkErr, tool.ErrLimit) {
+			return cleanupErr
+		}
+	}
+	for _, entry := range s.journal.Entries {
+		cleanupErr = errors.Join(cleanupErr, remove(entry.Path))
+		if ctx.Err() != nil || errors.Is(cleanupErr, tool.ErrLimit) {
+			return cleanupErr
+		}
+	}
+	return cleanupErr
 }
 
 // RecoverSandbox 在实例锁保护下回收中断执行的 Windows 沙箱，失败时阻止应用继续初始化。

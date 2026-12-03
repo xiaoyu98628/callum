@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -183,6 +184,185 @@ func TestWindowsSandboxACLLockCancellation(t *testing.T) {
 	err := withSandboxACLLock(ctx, func() error { called = true; return nil })
 	if !errors.Is(err, context.DeadlineExceeded) || called {
 		t.Fatalf("等待互斥量时丢失取消或执行了回调: %v called=%v", err, called)
+	}
+}
+
+func TestWindowsSandboxACLCleanupCancellation(t *testing.T) {
+	root := t.TempDir()
+	sid, err := sandboxSID("callum.command." + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sandboxACLEntry{Path: root, Directory: true, Mask: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE}
+	if err := updateSandboxACL(entry, sid, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := updateSandboxACL(entry, sid, true); err != nil {
+			t.Error(err)
+		}
+	})
+	state := sandboxState{sid: sid, journal: sandboxJournal{Roots: []sandboxRoot{{Path: root}}, Entries: []sandboxACLEntry{entry}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := state.removeACLs(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ACL 回收未遵守清理上下文: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(root, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || !strings.Contains(sd.String(), sid.String()) {
+		t.Fatalf("取消后仍修改了 ACL: %v", err)
+	}
+	if err := state.removeACLs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sd, err = windows.GetNamedSecurityInfo(root, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || strings.Contains(sd.String(), sid.String()) {
+		t.Fatalf("重试没有回收 ACL: %v", err)
+	}
+}
+
+func TestWindowsSandboxACLCleanupCoversOverlappingRootsAndRenames(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "nested")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := sandboxSID("callum.command." + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := sandboxSID("callum.command." + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sandboxACLEntry{Path: root, Directory: true, Mask: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE}
+	for _, identity := range []*windows.SID{sid, other} {
+		if err := updateSandboxACL(entry, identity, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created := filepath.Join(root, "new.txt")
+	moved := filepath.Join(child, "moved.txt")
+	if err := os.WriteFile(created, []byte("inherited"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(created, moved); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, path := range []string{root, child, moved} {
+			for _, identity := range []*windows.SID{sid, other} {
+				if err := updateSandboxACL(sandboxACLEntry{Path: path}, identity, true); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	})
+	state := sandboxState{sid: sid, journal: sandboxJournal{Roots: []sandboxRoot{{Path: child}, {Path: root}}, Temporary: child, ProtectedDirectory: root, Entries: []sandboxACLEntry{entry, {Path: created}}}}
+	for range 2 {
+		if err := state.removeACLs(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{root, child, moved} {
+		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sd.String(), sid.String()) {
+			t.Fatalf("新建、改名或重叠目录残留本次 SID: %s", path)
+		}
+		if path != child && !strings.Contains(sd.String(), other.String()) {
+			t.Fatalf("回收影响了其他执行: %s", path)
+		}
+	}
+}
+
+func TestWindowsSandboxACLCleanupRechecksReplacedPath(t *testing.T) {
+	root := t.TempDir()
+	sid, err := sandboxSID("callum.command." + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sandboxACLEntry{Path: root, Directory: true, Mask: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE}
+	if err := updateSandboxACL(entry, sid, false); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "replaced.txt")
+	t.Cleanup(func() {
+		for _, target := range []string{root, path} {
+			if err := updateSandboxACL(sandboxACLEntry{Path: target}, sid, true); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := os.WriteFile(path, []byte("before"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 保持旧对象存活，避免删除后文件标识立即被系统复用。
+	old, err := openTargetPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	visited := make(map[string]struct{})
+	if err := updateSandboxACLWithVisits(sandboxACLEntry{Path: path}, sid, true, visited); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateSandboxACLWithVisits(sandboxACLEntry{Path: path}, sid, true, visited); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || strings.Contains(sd.String(), sid.String()) || len(visited) != 2 {
+		t.Fatalf("旧路径缓存使替换对象保留权限: identities=%d err=%v", len(visited), err)
+	}
+}
+
+func TestWindowsSandboxACLCleanupBudgetPreservesPermissions(t *testing.T) {
+	root := t.TempDir()
+	sid, err := sandboxSID("callum.command." + rand.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := sandboxACLEntry{Path: root, Directory: true, Mask: windows.FILE_GENERIC_READ | windows.FILE_GENERIC_EXECUTE}
+	if err := updateSandboxACL(entry, sid, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := updateSandboxACL(entry, sid, true); err != nil {
+			t.Error(err)
+		}
+	})
+	visited := make(map[string]struct{})
+	for i := range maxSandboxEntries {
+		visited[fmt.Sprintf("previous:%d", i)] = struct{}{}
+	}
+	if err := updateSandboxACLWithVisits(entry, sid, true, visited); !errors.Is(err, tool.ErrLimit) {
+		t.Fatalf("回收接受了超限对象: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(root, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || !strings.Contains(sd.String(), sid.String()) {
+		t.Fatalf("资源检查失败仍修改了 ACL: %v", err)
+	}
+	clear(visited)
+	if err := updateSandboxACLWithVisits(entry, sid, true, visited); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxSandboxEntries - 1 {
+		visited[fmt.Sprintf("previous:%d", i)] = struct{}{}
+	}
+	if err := updateSandboxACLWithVisits(entry, sid, true, visited); err != nil {
+		t.Fatalf("已回收对象重复占用了预算: %v", err)
 	}
 }
 

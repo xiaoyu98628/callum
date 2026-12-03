@@ -35,6 +35,24 @@ Remove-Item Env:CALLUM_TEST_SKILLS_DIR
 
 Windows 命令的权限预算与恢复规则见 [非交互命令执行](tools-and-approvals.md#非交互命令执行)，内部实现见 [Windows 沙箱设计](design/conversations.md#windows-原生命令沙箱实现与待验收范围)。HTTP 429 是独立的模型服务响应，本次本地回归不证明它已消失。
 
+### macOS 宿主上的 Windows 修复与待验收
+
+权限回收改为先扫描当前目录树，再补查恢复记录中未覆盖的路径，同一次回收按卷、文件标识与创建时间复用已完成的 ACL 处理，重叠根和恢复路径仍重新打开以核对对象；仍覆盖新建、改名和被替换的对象，并保留其他执行的 SID。全部回收路径共用 65,536 个实际文件身份的资源边界，30 秒清理预算同时约束互斥等待、目录扫描与逐项处理。失败保留恢复记录，后续启动继续恢复。文件属性与身份复用同一次句柄查询，减少重复系统调用。这些调整尚待 Windows x64 原生验证和耗时测量，不代表已解决全部性能问题。
+
+`TestBundledNodePipes` 独立覆盖同步捕获、异步双流和 fork IPC，输出实际 Node/libuv 版本；外层执行超时负责回收整个进程树，不能依赖卡在管道创建中的 Node 自身超时。当前 Node 26.13.0 的 [libuv 版本为 1.52.1](https://github.com/nodejs/node/blob/v26.13.0/deps/uv/include/uv/version.h)，上游已在 [AppContainer 管道修复](https://github.com/libuv/libuv/pull/5181) 中改用容器内的 `LOCAL` 管道命名空间。本次没有替换客户端运行时，Windows 管道兼容问题继续保留；更新 Go 服务不能替代 Node 内部修复。
+
+`TestBundledGit` 将版本、HTTPS 辅助程序、LFS、资源路径、仓库操作与 Python 子进程分别验证，某个子测试失败不会跳过其余独立检查。`TestWindowsSandboxPathResolution` 在相同 AppContainer 内检查当前目录、DOS/NT 最终路径和长路径 API，帮助区分工具资源与系统路径解析失败；不通过扩大父目录或系统对象权限规避问题。Git 目录访问的根因和修复仍需 Windows 实机证据。
+
+在前述独立运行时目录准备完成后，可单独运行这些回归；已知不兼容应保留失败，不将继承标准流的通过结果替代管道验收：
+
+```powershell
+go test -mod=readonly ./internal/tool/builtin/command/run -run '^(TestBundledNodePipes|TestBundledGit|TestWindowsSandboxPathResolution|TestWindowsSandboxACLCleanup.*)$' -count=1 -timeout=15m -v
+```
+
+macOS 上的 Windows 交叉构建和测试编译仅验证静态兼容性；Windows 原生测试及性能验收需要分别记录。
+
+本轮在 macOS ARM64 通过命令包、运行时资源和 Agent 服务定向测试，包含独立临时目录下的随附 Node 管道／IPC 与 Git 分项测试；`go vet`、`go fix -diff`、`scripts/check-race.sh`、无 CGo 构建、格式与差异检查通过。Windows x64 的命令包静态检查、服务交叉构建和测试程序编译通过，新增 Windows 原生用例尚未执行。本轮未替换桌面客户端的随附服务或 Node/Git 资源，原有 Windows 兼容缺口仍按上文保留。
+
 ## 模块职责
 
 当前模块与后续规划按职责组织如下：

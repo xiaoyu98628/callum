@@ -18,19 +18,19 @@ const 沙箱文件全部访问 = 0x001f01ff
 const 沙箱删除子级 = 0x40
 
 var (
-	沙箱用户环境    = Windows包.新建延迟系统动态链接库("userenv.dll")
+	沙箱用户环境            = Windows包.新建延迟系统动态链接库("userenv.dll")
 	创建应用容器配置档 = 沙箱用户环境.新建进程("CreateAppContainerProfile")
 	删除应用容器配置档 = 沙箱用户环境.新建进程("DeleteAppContainerProfile")
-	派生应用容器SID = 沙箱用户环境.新建进程("DeriveAppContainerSidFromAppContainerName")
-	创建受限词元    = Windows包.新建延迟系统动态链接库("advapi32.dll").新建进程("CreateRestrictedToken")
+	派生应用容器SID     = 沙箱用户环境.新建进程("DeriveAppContainerSidFromAppContainerName")
+	创建受限词元     = Windows包.新建延迟系统动态链接库("advapi32.dll").新建进程("CreateRestrictedToken")
 )
 
 // securityCapabilities 使用 Windows SDK 布局，适用于 x64 和 ARM64。
 type 安全能力集 struct {
-	SID *Windows包.SID
+	SID          *Windows包.SID
 	能力集 *Windows包.SID并且属性集
-	数量  uint32
-	预留  uint32
+	数量        uint32
+	预留     uint32
 }
 
 func 沙箱结果码(结果 uintptr) error {
@@ -182,10 +182,15 @@ func 沙箱路径身份(路径 string) (身份 string, 返回错误 error) {
 	if 信息.文件属性集&Windows包.文件属性重解析点 != 0 {
 		return "", 工具包.已拒绝错误
 	}
-	return 文件身份(文件, nil)
+	return Windows文件身份(信息), nil
 }
 
 func 更新沙箱ACL(条目 沙箱ACL条目, SID *Windows包.SID, 移除 bool) (返回错误 error) {
+	return 带访问记录更新沙箱ACL(条目, SID, 移除, nil)
+}
+
+// 回收记录按卷、文件标识和创建时间去重，避免路径替换或文件标识复用命中旧结果。
+func 带访问记录更新沙箱ACL(条目 沙箱ACL条目, SID *Windows包.SID, 移除 bool, 已访问 map[string]struct{}) (返回错误 error) {
 	文件, 错误 := 打开沙箱ACL路径(条目.路径)
 	if 移除 && (错误判断包.是否属于(错误, Windows包.错误文件不已找到) || 错误判断包.是否属于(错误, Windows包.错误路径不已找到)) {
 		return nil
@@ -193,7 +198,13 @@ func 更新沙箱ACL(条目 沙箱ACL条目, SID *Windows包.SID, 移除 bool) (
 	if 错误 != nil {
 		return 错误
 	}
-	defer func() { 返回错误 = 错误判断包.合并(返回错误, 文件.关闭()) }()
+	var 访问键 string
+	defer func() {
+		返回错误 = 错误判断包.合并(返回错误, 文件.关闭())
+		if 返回错误 == nil && 移除 && 已访问 != nil {
+			已访问[访问键] = struct{}{}
+		}
+	}()
 	var 信息 Windows包.依据句柄文件信息
 	if 错误 := Windows包.获取文件信息依据句柄(Windows包.句柄(文件.文件描述符()), &信息); 错误 != nil {
 		return 错误
@@ -205,12 +216,19 @@ func 更新沙箱ACL(条目 沙箱ACL条目, SID *Windows包.SID, 移除 bool) (
 	if !移除 && 目录 != 条目.目录 {
 		return 工具包.冲突错误
 	}
-	身份, 错误 := 文件身份(文件, nil)
-	if 错误 != nil {
-		return 错误
-	}
+	// 属性与身份来自同一次句柄查询，不为身份再发起系统调用。
+	身份 := Windows文件身份(信息)
 	if !移除 && 条目.身份 != "" && 身份 != 条目.身份 {
 		return 工具包.冲突错误
+	}
+	if 移除 && 已访问 != nil {
+		访问键 = 格式化包.格式化字符串("%s:%d:%d", 身份, 信息.创建时间.时间高位, 信息.创建时间.时间低位)
+		if _, 成功 := 已访问[访问键]; 成功 {
+			return nil
+		}
+		if len(已访问) >= 最大沙箱条目集 {
+			return &工具包.资源上限错误{资源名称: "Windows 沙箱 ACL 回收对象数", 实际值: len(已访问) + 1, 上限: 最大沙箱条目集}
+		}
 	}
 	安全描述符, 错误 := Windows包.获取安全信息(Windows包.句柄(文件.文件描述符()), Windows包.步骤错误文件对象, Windows包.DACL安全信息)
 	if 错误 != nil {

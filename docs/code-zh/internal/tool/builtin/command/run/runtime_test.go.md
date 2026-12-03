@@ -186,6 +186,51 @@ console.log('bundled-node-ok');
 }
 
 // 使用本次准备的 Git 验证真实仓库操作，所有写入限定在测试临时目录。
+// 捕获输出与 IPC 必须独立验证，继承标准流的成功不能覆盖这些边界。
+func Test内置Node管道(测试器 *测试包.测试器) {
+	目录 := 操作系统包.获取环境变量("CALLUM_TEST_RUNTIME_DIR")
+	if 目录 == "" {
+		测试器.跳过("需要本次准备的独立运行时资源")
+	}
+	资源包, 错误 := 运行时资源包.加载(测试器.上下文(), 目录)
+	if 错误 != nil {
+		测试器.报告致命错误(错误)
+	}
+	for _, 用例 := range []struct{ 名称, 脚本 string }{
+		{"exec_file_sync", `assert.equal(cp.execFileSync(process.execPath, ['-e', "process.stdout.write('child-ok')"], {encoding: 'utf8', timeout: 5000, windowsHide: true}), 'child-ok'); console.log('node-pipe-ok')`},
+		{"spawn", `const child = cp.spawn(process.execPath, ['-e', "process.stdout.write('out'); process.stderr.write('err')"], {windowsHide: true}); let out = '', err = ''; child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b); child.on('error', e => {throw e}); child.on('close', (code, signal) => {assert.equal(code, 0); assert.equal(signal, null); assert.equal(out, 'out'); assert.equal(err, 'err'); console.log('node-pipe-ok')})`},
+		{"fork", `let received = false; const child = cp.fork('child.cjs', [], {execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true}); child.on('error', e => {throw e}); child.on('message', m => {assert.equal(m, 'child-ok'); received = true}); child.on('close', (code, signal) => {assert.equal(code, 0); assert.equal(signal, null); assert.equal(received, true); console.log('node-pipe-ok')})`},
+	} {
+		测试器.执行(用例.名称, func(测试器 *测试包.测试器) {
+			工作目录 := 测试器.创建临时目录()
+			if 错误 := 操作系统包.写入文件(文件路径包.合并(工作目录, "child.cjs"), []byte("process.send('child-ok'); process.disconnect()"), 0600); 错误 != nil {
+				测试器.报告致命错误(错误)
+			}
+			实例 := 新建带有运行时(操作系统包.环境变量集(), 工具包.受保护数据{获取目录: 测试器.创建临时目录()}, 资源包).(*命令工具)
+			脚本 := `const assert = require('node:assert/strict'); const cp = require('node:child_process'); console.log('node-pipe-start', process.version, process.versions.uv); ` + 用例.脚本
+			原始, 错误 := JSON包.序列化(参数{命令: []string{"node", "-e", 脚本}, 工作目录: 工作目录})
+			if 错误 != nil {
+				测试器.报告致命错误(错误)
+			}
+			调用, 错误 := 实例.准备带有权限(测试器.上下文(), 工具包.范围{}, 原始, 工具包.执行权限{沙箱模式: 工具包.沙箱只读})
+			if 错误 != nil {
+				测试器.报告致命错误(错误)
+			}
+			// 旧 libuv 会卡在创建管道，Node 内部 timeout 无法接管，必须由工具结束整个 Job。
+			执行上下文, 取消函数 := 上下文包.创建超时上下文(测试器.上下文(), 45*时间包.秒)
+			defer 取消函数()
+			结果, 执行错误 := 调用.执行(执行上下文)
+			if 错误 := 错误判断包.合并(执行错误, 调用.关闭()); 错误 != nil {
+				测试器.格式化报告致命错误("Node 管道或 IPC 执行失败: %s %v", 结果.输出, 错误)
+			}
+			报告 := 解码报告(测试器, 结果)
+			if 报告.退出码 == nil || *报告.退出码 != 0 || !报告.清理完成 || !字符串包.包含(报告.标准输出.数据, "node-pipe-ok") {
+				测试器.格式化报告致命错误("Node 管道或 IPC 未正常结束及回收: %s", 结果.输出)
+			}
+		})
+	}
+}
+
 func Test随附Git(测试器 *测试包.测试器) {
 	目录 := 操作系统包.获取环境变量("CALLUM_TEST_RUNTIME_DIR")
 	if 目录 == "" {
@@ -202,14 +247,16 @@ func Test随附Git(测试器 *测试包.测试器) {
 	}
 	实例 := 新建带有运行时(环境, 工具包.受保护数据{获取目录: 测试器.创建临时目录()}, 资源包).(*命令工具)
 	仓储 := 测试器.创建临时目录()
-	执行Git := func(模式 工具包.沙箱模式, 参数 ...string) 进程报告 {
+	执行Git := func(测试器 *测试包.测试器, 模式 工具包.沙箱模式, 参数 ...string) 进程报告 {
 		测试器.标记测试辅助函数()
 		原始, _ := JSON包.序列化(参数{命令: append([]string{"git"}, 参数...), 工作目录: 仓储})
 		调用, 错误 := 实例.准备带有权限(测试器.上下文(), 工具包.范围{}, 原始, 工具包.执行权限{沙箱模式: 模式})
 		if 错误 != nil {
 			测试器.报告致命错误(错误)
 		}
-		结果, 执行错误 := 调用.执行(测试器.上下文())
+		执行上下文, 取消函数 := 上下文包.创建超时上下文(测试器.上下文(), 45*时间包.秒)
+		defer 取消函数()
+		结果, 执行错误 := 调用.执行(执行上下文)
 		if 错误 := 错误判断包.合并(执行错误, 调用.关闭()); 错误 != nil {
 			测试器.格式化报告致命错误("Git 执行失败: %s %v", 结果.输出, 错误)
 		}
@@ -219,95 +266,104 @@ func Test随附Git(测试器 *测试包.测试器) {
 		}
 		return 报告
 	}
-	成功 := func(模式 工具包.沙箱模式, 参数 ...string) string {
+	成功 := func(测试器 *测试包.测试器, 模式 工具包.沙箱模式, 参数 ...string) string {
 		测试器.标记测试辅助函数()
-		报告 := 执行Git(模式, 参数...)
+		报告 := 执行Git(测试器, 模式, 参数...)
 		if *报告.退出码 != 0 {
 			测试器.格式化报告致命错误("git %v: exit=%d stdout=%s stderr=%s", 参数, *报告.退出码, 报告.标准输出.数据, 报告.标准错误输出.数据)
 		}
 		return 报告.标准输出.数据
 	}
-	成功(工具包.沙箱只读, "--version")
+	测试器.执行("version", func(测试器 *测试包.测试器) { 成功(测试器, 工具包.沙箱只读, "--version") })
 	// HTTPS 辅助程序在空 stdin 下以 1 结束，不连接端点；查找或依赖加载失败会有诊断。
-	远程 := 执行Git(工具包.沙箱只读, "remote-https", "origin", "https://example.invalid/not-accessed")
-	if *远程.退出码 != 1 || 远程.标准输出.数据 != "" || 远程.标准错误输出.数据 != "" {
-		测试器.格式化报告致命错误("HTTPS 辅助程序未正常处理 EOF: %+v", 远程)
-	}
-	成功(工具包.沙箱只读, "lfs", "version")
-	if 实际值 := 字符串包.裁剪空间(成功(工具包.沙箱只读, "--exec-path")); !字符串包.存在前缀(实际值, 资源包.获取目录()+string(文件路径包.分隔符)) {
-		测试器.格式化报告致命错误("辅助程序没有固定: %s", 实际值)
-	}
-	成功(工具包.沙箱完整访问, "init", "--initial-branch=main")
-	if _, 错误 := 操作系统包.状态信息(文件路径包.合并(仓储, ".git", "hooks", "pre-commit.sample")); 错误 != nil {
-		测试器.报告致命错误("没有使用随附 Git 模板:", 错误)
-	}
-	成功(工具包.沙箱完整访问, "config", "user.name", "Callum Test")
-	成功(工具包.沙箱完整访问, "config", "user.email", "callum-test@example.invalid")
-	成功(工具包.沙箱完整访问, "config", "commit.gpgsign", "false")
-	文件 := 文件路径包.合并(仓储, "tracked.txt")
-	if 错误 := 操作系统包.写入文件(文件, []byte("before\n"), 0600); 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	成功(工具包.沙箱完整访问, "add", "tracked.txt")
-	成功(工具包.沙箱完整访问, "commit", "-m", "controlled commit")
-	if !字符串包.包含(成功(工具包.沙箱只读, "log", "-1", "--format=%s"), "controlled commit") {
-		测试器.报告致命错误("无法读取提交")
-	}
-	if 错误 := 操作系统包.写入文件(文件, []byte("after\n"), 0600); 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	索引 := 文件路径包.合并(仓储, ".git", "index")
-	之前, 错误 := 操作系统包.读取文件(索引)
-	if 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	信息, 错误 := 操作系统包.状态信息(索引)
-	if 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	if !字符串包.包含(成功(工具包.沙箱只读, "status", "--short"), "tracked.txt") {
-		测试器.报告致命错误("状态没有报告修改")
-	}
-	之后, 错误 := 操作系统包.读取文件(索引)
-	if 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	之后信息, 错误 := 操作系统包.状态信息(索引)
-	if 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	if string(之前) != string(之后) || !信息.模块时间().相等(之后信息.模块时间()) {
-		测试器.报告致命错误("只读 status 修改了索引")
-	}
-	if !字符串包.包含(成功(工具包.沙箱只读, "diff", "--no-ext-diff"), "+after") {
-		测试器.报告致命错误("无法读取差异")
-	}
-	if 代码 := *执行Git(工具包.沙箱只读, "diff", "--exit-code", "--no-ext-diff").退出码; 代码 != 1 {
-		测试器.格式化报告致命错误("差异退出码丢失: %d", 代码)
-	}
-	if 运行时包.目标操作系统 == "darwin" || 运行时包.目标操作系统 == "windows" {
-		if *执行Git(工具包.沙箱只读, "add", "tracked.txt").退出码 == 0 {
-			测试器.报告致命错误("只读沙箱允许修改 .git")
+	测试器.执行("https_helper", func(测试器 *测试包.测试器) {
+		远程 := 执行Git(测试器, 工具包.沙箱只读, "remote-https", "origin", "https://example.invalid/not-accessed")
+		if *远程.退出码 != 1 || 远程.标准输出.数据 != "" || 远程.标准错误输出.数据 != "" {
+			测试器.格式化报告致命错误("HTTPS 辅助程序未正常处理 EOF: %+v", 远程)
 		}
-	}
-	复制 := 文件路径包.合并(测试器.创建临时目录(), "local clone")
-	成功(工具包.沙箱完整访问, "clone", "--no-local", "--no-hardlinks", 仓储, 复制)
-	if 数据, 错误 := 操作系统包.读取文件(文件路径包.合并(复制, "tracked.txt")); 错误 != nil || string(数据) != "before\n" {
-		测试器.格式化报告致命错误("本地克隆内容错误: %q %v", 数据, 错误)
-	}
+	})
+	测试器.执行("lfs", func(测试器 *测试包.测试器) { 成功(测试器, 工具包.沙箱只读, "lfs", "version") })
+	测试器.执行("exec_path", func(测试器 *测试包.测试器) {
+		if 实际值 := 字符串包.裁剪空间(成功(测试器, 工具包.沙箱只读, "--exec-path")); !字符串包.存在前缀(实际值, 资源包.获取目录()+string(文件路径包.分隔符)) {
+			测试器.格式化报告致命错误("辅助程序没有固定: %s", 实际值)
+		}
+	})
+	// 独立子测试保证辅助程序失败不会掩盖仓库读写的验证结果。
+	测试器.执行("repository", func(测试器 *测试包.测试器) {
+		成功(测试器, 工具包.沙箱完整访问, "init", "--initial-branch=main")
+		if _, 错误 := 操作系统包.状态信息(文件路径包.合并(仓储, ".git", "hooks", "pre-commit.sample")); 错误 != nil {
+			测试器.报告致命错误("没有使用随附 Git 模板:", 错误)
+		}
+		成功(测试器, 工具包.沙箱完整访问, "config", "user.name", "Callum Test")
+		成功(测试器, 工具包.沙箱完整访问, "config", "user.email", "callum-test@example.invalid")
+		成功(测试器, 工具包.沙箱完整访问, "config", "commit.gpgsign", "false")
+		文件 := 文件路径包.合并(仓储, "tracked.txt")
+		if 错误 := 操作系统包.写入文件(文件, []byte("before\n"), 0600); 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		成功(测试器, 工具包.沙箱完整访问, "add", "tracked.txt")
+		成功(测试器, 工具包.沙箱完整访问, "commit", "-m", "controlled commit")
+		if !字符串包.包含(成功(测试器, 工具包.沙箱只读, "log", "-1", "--format=%s"), "controlled commit") {
+			测试器.报告致命错误("无法读取提交")
+		}
+		if 错误 := 操作系统包.写入文件(文件, []byte("after\n"), 0600); 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		索引 := 文件路径包.合并(仓储, ".git", "index")
+		之前, 错误 := 操作系统包.读取文件(索引)
+		if 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		信息, 错误 := 操作系统包.状态信息(索引)
+		if 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		if !字符串包.包含(成功(测试器, 工具包.沙箱只读, "status", "--short"), "tracked.txt") {
+			测试器.报告致命错误("状态没有报告修改")
+		}
+		之后, 错误 := 操作系统包.读取文件(索引)
+		if 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		之后信息, 错误 := 操作系统包.状态信息(索引)
+		if 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		if string(之前) != string(之后) || !信息.模块时间().相等(之后信息.模块时间()) {
+			测试器.报告致命错误("只读 status 修改了索引")
+		}
+		if !字符串包.包含(成功(测试器, 工具包.沙箱只读, "diff", "--no-ext-diff"), "+after") {
+			测试器.报告致命错误("无法读取差异")
+		}
+		if 代码 := *执行Git(测试器, 工具包.沙箱只读, "diff", "--exit-code", "--no-ext-diff").退出码; 代码 != 1 {
+			测试器.格式化报告致命错误("差异退出码丢失: %d", 代码)
+		}
+		if 运行时包.目标操作系统 == "darwin" || 运行时包.目标操作系统 == "windows" {
+			if *执行Git(测试器, 工具包.沙箱只读, "add", "tracked.txt").退出码 == 0 {
+				测试器.报告致命错误("只读沙箱允许修改 .git")
+			}
+		}
+		复制 := 文件路径包.合并(测试器.创建临时目录(), "local clone")
+		成功(测试器, 工具包.沙箱完整访问, "clone", "--no-local", "--no-hardlinks", 仓储, 复制)
+		if 数据, 错误 := 操作系统包.读取文件(文件路径包.合并(复制, "tracked.txt")); 错误 != nil || string(数据) != "before\n" {
+			测试器.格式化报告致命错误("本地克隆内容错误: %q %v", 数据, 错误)
+		}
+	})
 	// PATH 内没有系统程序，验证解释器子进程同样找到内置 Git。
-	Python := `import subprocess; print(subprocess.check_output(["git","--version"],text=True))`
-	原始, _ := JSON包.序列化(参数{命令: []string{"python3", "-c", Python}, 工作目录: 仓储})
-	调用, 错误 := 实例.准备带有权限(测试器.上下文(), 工具包.范围{}, 原始, 工具包.执行权限{沙箱模式: 工具包.沙箱只读})
-	if 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	结果, 执行错误 := 调用.执行(测试器.上下文())
-	if 错误 := 错误判断包.合并(执行错误, 调用.关闭()); 错误 != nil {
-		测试器.报告致命错误(错误)
-	}
-	if 报告 := 解码报告(测试器, 结果); 报告.退出码 == nil || *报告.退出码 != 0 || !字符串包.包含(报告.标准输出.数据, "git version 2.56.1") {
-		测试器.格式化报告致命错误("子进程没有使用内置 Git: %s", 结果.输出)
-	}
+	测试器.执行("python_child", func(测试器 *测试包.测试器) {
+		Python := `import subprocess; print(subprocess.check_output(["git","--version"],text=True))`
+		原始, _ := JSON包.序列化(参数{命令: []string{"python3", "-c", Python}, 工作目录: 仓储})
+		调用, 错误 := 实例.准备带有权限(测试器.上下文(), 工具包.范围{}, 原始, 工具包.执行权限{沙箱模式: 工具包.沙箱只读})
+		if 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		结果, 执行错误 := 调用.执行(测试器.上下文())
+		if 错误 := 错误判断包.合并(执行错误, 调用.关闭()); 错误 != nil {
+			测试器.报告致命错误(错误)
+		}
+		if 报告 := 解码报告(测试器, 结果); 报告.退出码 == nil || *报告.退出码 != 0 || !字符串包.包含(报告.标准输出.数据, "git version 2.56.1") {
+			测试器.格式化报告致命错误("子进程没有使用内置 Git: %s", 结果.输出)
+		}
+	})
 }
 ```

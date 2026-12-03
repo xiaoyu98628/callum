@@ -185,6 +185,51 @@ console.log('bundled-node-ok');
 }
 
 // 使用本次准备的 Git 验证真实仓库操作，所有写入限定在测试临时目录。
+// 捕获输出与 IPC 必须独立验证，继承标准流的成功不能覆盖这些边界。
+func TestBundledNodePipes(t *testing.T) {
+	directory := os.Getenv("CALLUM_TEST_RUNTIME_DIR")
+	if directory == "" {
+		t.Skip("需要本次准备的独立运行时资源")
+	}
+	bundle, err := runtimeassets.Load(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, script string }{
+		{"exec_file_sync", `assert.equal(cp.execFileSync(process.execPath, ['-e', "process.stdout.write('child-ok')"], {encoding: 'utf8', timeout: 5000, windowsHide: true}), 'child-ok'); console.log('node-pipe-ok')`},
+		{"spawn", `const child = cp.spawn(process.execPath, ['-e', "process.stdout.write('out'); process.stderr.write('err')"], {windowsHide: true}); let out = '', err = ''; child.stdout.on('data', b => out += b); child.stderr.on('data', b => err += b); child.on('error', e => {throw e}); child.on('close', (code, signal) => {assert.equal(code, 0); assert.equal(signal, null); assert.equal(out, 'out'); assert.equal(err, 'err'); console.log('node-pipe-ok')})`},
+		{"fork", `let received = false; const child = cp.fork('child.cjs', [], {execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true}); child.on('error', e => {throw e}); child.on('message', m => {assert.equal(m, 'child-ok'); received = true}); child.on('close', (code, signal) => {assert.equal(code, 0); assert.equal(signal, null); assert.equal(received, true); console.log('node-pipe-ok')})`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd := t.TempDir()
+			if err := os.WriteFile(filepath.Join(cwd, "child.cjs"), []byte("process.send('child-ok'); process.disconnect()"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			instance := NewWithRuntime(os.Environ(), tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
+			script := `const assert = require('node:assert/strict'); const cp = require('node:child_process'); console.log('node-pipe-start', process.version, process.versions.uv); ` + tc.script
+			raw, err := json.Marshal(arguments{Command: []string{"node", "-e", script}, Cwd: cwd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			call, err := instance.PrepareWithPermissions(t.Context(), tool.Scope{}, raw, tool.ExecutionPermissions{SandboxMode: tool.SandboxReadOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 旧 libuv 会卡在创建管道，Node 内部 timeout 无法接管，必须由工具结束整个 Job。
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			result, executeErr := call.Execute(ctx)
+			if err := errors.Join(executeErr, call.Close()); err != nil {
+				t.Fatalf("Node 管道或 IPC 执行失败: %s %v", result.Output, err)
+			}
+			report := decodeReport(t, result)
+			if report.ExitCode == nil || *report.ExitCode != 0 || !report.CleanupComplete || !strings.Contains(report.Stdout.Data, "node-pipe-ok") {
+				t.Fatalf("Node 管道或 IPC 未正常结束及回收: %s", result.Output)
+			}
+		})
+	}
+}
+
 func TestBundledGit(t *testing.T) {
 	directory := os.Getenv("CALLUM_TEST_RUNTIME_DIR")
 	if directory == "" {
@@ -201,14 +246,16 @@ func TestBundledGit(t *testing.T) {
 	}
 	instance := NewWithRuntime(environment, tool.ProtectedData{Directory: t.TempDir()}, bundle).(*commandTool)
 	repo := t.TempDir()
-	runGit := func(mode tool.SandboxMode, args ...string) processReport {
+	runGit := func(t *testing.T, mode tool.SandboxMode, args ...string) processReport {
 		t.Helper()
 		raw, _ := json.Marshal(arguments{Command: append([]string{"git"}, args...), Cwd: repo})
 		call, err := instance.PrepareWithPermissions(t.Context(), tool.Scope{}, raw, tool.ExecutionPermissions{SandboxMode: mode})
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, executeErr := call.Execute(t.Context())
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		result, executeErr := call.Execute(ctx)
 		if err := errors.Join(executeErr, call.Close()); err != nil {
 			t.Fatalf("Git 执行失败: %s %v", result.Output, err)
 		}
@@ -218,94 +265,103 @@ func TestBundledGit(t *testing.T) {
 		}
 		return report
 	}
-	success := func(mode tool.SandboxMode, args ...string) string {
+	success := func(t *testing.T, mode tool.SandboxMode, args ...string) string {
 		t.Helper()
-		report := runGit(mode, args...)
+		report := runGit(t, mode, args...)
 		if *report.ExitCode != 0 {
 			t.Fatalf("git %v: exit=%d stdout=%s stderr=%s", args, *report.ExitCode, report.Stdout.Data, report.Stderr.Data)
 		}
 		return report.Stdout.Data
 	}
-	success(tool.SandboxReadOnly, "--version")
+	t.Run("version", func(t *testing.T) { success(t, tool.SandboxReadOnly, "--version") })
 	// HTTPS 辅助程序在空 stdin 下以 1 结束，不连接端点；查找或依赖加载失败会有诊断。
-	remote := runGit(tool.SandboxReadOnly, "remote-https", "origin", "https://example.invalid/not-accessed")
-	if *remote.ExitCode != 1 || remote.Stdout.Data != "" || remote.Stderr.Data != "" {
-		t.Fatalf("HTTPS 辅助程序未正常处理 EOF: %+v", remote)
-	}
-	success(tool.SandboxReadOnly, "lfs", "version")
-	if got := strings.TrimSpace(success(tool.SandboxReadOnly, "--exec-path")); !strings.HasPrefix(got, bundle.Directory()+string(filepath.Separator)) {
-		t.Fatalf("辅助程序没有固定: %s", got)
-	}
-	success(tool.SandboxFullAccess, "init", "--initial-branch=main")
-	if _, err := os.Stat(filepath.Join(repo, ".git", "hooks", "pre-commit.sample")); err != nil {
-		t.Fatal("没有使用随附 Git 模板:", err)
-	}
-	success(tool.SandboxFullAccess, "config", "user.name", "Callum Test")
-	success(tool.SandboxFullAccess, "config", "user.email", "callum-test@example.invalid")
-	success(tool.SandboxFullAccess, "config", "commit.gpgsign", "false")
-	file := filepath.Join(repo, "tracked.txt")
-	if err := os.WriteFile(file, []byte("before\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	success(tool.SandboxFullAccess, "add", "tracked.txt")
-	success(tool.SandboxFullAccess, "commit", "-m", "controlled commit")
-	if !strings.Contains(success(tool.SandboxReadOnly, "log", "-1", "--format=%s"), "controlled commit") {
-		t.Fatal("无法读取提交")
-	}
-	if err := os.WriteFile(file, []byte("after\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	index := filepath.Join(repo, ".git", "index")
-	before, err := os.ReadFile(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(success(tool.SandboxReadOnly, "status", "--short"), "tracked.txt") {
-		t.Fatal("状态没有报告修改")
-	}
-	after, err := os.ReadFile(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterInfo, err := os.Stat(index)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(before) != string(after) || !info.ModTime().Equal(afterInfo.ModTime()) {
-		t.Fatal("只读 status 修改了索引")
-	}
-	if !strings.Contains(success(tool.SandboxReadOnly, "diff", "--no-ext-diff"), "+after") {
-		t.Fatal("无法读取差异")
-	}
-	if code := *runGit(tool.SandboxReadOnly, "diff", "--exit-code", "--no-ext-diff").ExitCode; code != 1 {
-		t.Fatalf("差异退出码丢失: %d", code)
-	}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
-		if *runGit(tool.SandboxReadOnly, "add", "tracked.txt").ExitCode == 0 {
-			t.Fatal("只读沙箱允许修改 .git")
+	t.Run("https_helper", func(t *testing.T) {
+		remote := runGit(t, tool.SandboxReadOnly, "remote-https", "origin", "https://example.invalid/not-accessed")
+		if *remote.ExitCode != 1 || remote.Stdout.Data != "" || remote.Stderr.Data != "" {
+			t.Fatalf("HTTPS 辅助程序未正常处理 EOF: %+v", remote)
 		}
-	}
-	clone := filepath.Join(t.TempDir(), "local clone")
-	success(tool.SandboxFullAccess, "clone", "--no-local", "--no-hardlinks", repo, clone)
-	if data, err := os.ReadFile(filepath.Join(clone, "tracked.txt")); err != nil || string(data) != "before\n" {
-		t.Fatalf("本地克隆内容错误: %q %v", data, err)
-	}
+	})
+	t.Run("lfs", func(t *testing.T) { success(t, tool.SandboxReadOnly, "lfs", "version") })
+	t.Run("exec_path", func(t *testing.T) {
+		if got := strings.TrimSpace(success(t, tool.SandboxReadOnly, "--exec-path")); !strings.HasPrefix(got, bundle.Directory()+string(filepath.Separator)) {
+			t.Fatalf("辅助程序没有固定: %s", got)
+		}
+	})
+	// 独立子测试保证辅助程序失败不会掩盖仓库读写的验证结果。
+	t.Run("repository", func(t *testing.T) {
+		success(t, tool.SandboxFullAccess, "init", "--initial-branch=main")
+		if _, err := os.Stat(filepath.Join(repo, ".git", "hooks", "pre-commit.sample")); err != nil {
+			t.Fatal("没有使用随附 Git 模板:", err)
+		}
+		success(t, tool.SandboxFullAccess, "config", "user.name", "Callum Test")
+		success(t, tool.SandboxFullAccess, "config", "user.email", "callum-test@example.invalid")
+		success(t, tool.SandboxFullAccess, "config", "commit.gpgsign", "false")
+		file := filepath.Join(repo, "tracked.txt")
+		if err := os.WriteFile(file, []byte("before\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		success(t, tool.SandboxFullAccess, "add", "tracked.txt")
+		success(t, tool.SandboxFullAccess, "commit", "-m", "controlled commit")
+		if !strings.Contains(success(t, tool.SandboxReadOnly, "log", "-1", "--format=%s"), "controlled commit") {
+			t.Fatal("无法读取提交")
+		}
+		if err := os.WriteFile(file, []byte("after\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		index := filepath.Join(repo, ".git", "index")
+		before, err := os.ReadFile(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(success(t, tool.SandboxReadOnly, "status", "--short"), "tracked.txt") {
+			t.Fatal("状态没有报告修改")
+		}
+		after, err := os.ReadFile(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterInfo, err := os.Stat(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(before) != string(after) || !info.ModTime().Equal(afterInfo.ModTime()) {
+			t.Fatal("只读 status 修改了索引")
+		}
+		if !strings.Contains(success(t, tool.SandboxReadOnly, "diff", "--no-ext-diff"), "+after") {
+			t.Fatal("无法读取差异")
+		}
+		if code := *runGit(t, tool.SandboxReadOnly, "diff", "--exit-code", "--no-ext-diff").ExitCode; code != 1 {
+			t.Fatalf("差异退出码丢失: %d", code)
+		}
+		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+			if *runGit(t, tool.SandboxReadOnly, "add", "tracked.txt").ExitCode == 0 {
+				t.Fatal("只读沙箱允许修改 .git")
+			}
+		}
+		clone := filepath.Join(t.TempDir(), "local clone")
+		success(t, tool.SandboxFullAccess, "clone", "--no-local", "--no-hardlinks", repo, clone)
+		if data, err := os.ReadFile(filepath.Join(clone, "tracked.txt")); err != nil || string(data) != "before\n" {
+			t.Fatalf("本地克隆内容错误: %q %v", data, err)
+		}
+	})
 	// PATH 内没有系统程序，验证解释器子进程同样找到内置 Git。
-	python := `import subprocess; print(subprocess.check_output(["git","--version"],text=True))`
-	raw, _ := json.Marshal(arguments{Command: []string{"python3", "-c", python}, Cwd: repo})
-	call, err := instance.PrepareWithPermissions(t.Context(), tool.Scope{}, raw, tool.ExecutionPermissions{SandboxMode: tool.SandboxReadOnly})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, executeErr := call.Execute(t.Context())
-	if err := errors.Join(executeErr, call.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if report := decodeReport(t, result); report.ExitCode == nil || *report.ExitCode != 0 || !strings.Contains(report.Stdout.Data, "git version 2.56.1") {
-		t.Fatalf("子进程没有使用内置 Git: %s", result.Output)
-	}
+	t.Run("python_child", func(t *testing.T) {
+		python := `import subprocess; print(subprocess.check_output(["git","--version"],text=True))`
+		raw, _ := json.Marshal(arguments{Command: []string{"python3", "-c", python}, Cwd: repo})
+		call, err := instance.PrepareWithPermissions(t.Context(), tool.Scope{}, raw, tool.ExecutionPermissions{SandboxMode: tool.SandboxReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, executeErr := call.Execute(t.Context())
+		if err := errors.Join(executeErr, call.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if report := decodeReport(t, result); report.ExitCode == nil || *report.ExitCode != 0 || !strings.Contains(report.Stdout.Data, "git version 2.56.1") {
+			t.Fatalf("子进程没有使用内置 Git: %s", result.Output)
+		}
+	})
 }
